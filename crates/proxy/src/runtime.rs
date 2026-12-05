@@ -49,11 +49,37 @@ struct LiveRun {
 /// reactor its provider processes are registered on, given to it by whoever
 /// owns that reactor. There is no `Default`: a registry cannot conjure a
 /// reactor without owning one.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RuntimeRegistry {
     runs: Arc<RwLock<BTreeMap<RunId, LiveRun>>>,
     activity: RunActivity,
     reactor: Handle,
+    provider_environment: Arc<BTreeMap<String, BTreeMap<String, String>>>,
+}
+
+impl std::fmt::Debug for RuntimeRegistry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let environment = self
+            .provider_environment
+            .iter()
+            .map(|(provider, values)| {
+                (
+                    provider,
+                    values
+                        .keys()
+                        .map(|variable| (variable, "[REDACTED]"))
+                        .collect::<BTreeMap<_, _>>(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        formatter
+            .debug_struct("RuntimeRegistry")
+            .field("runs", &self.runs)
+            .field("activity", &self.activity)
+            .field("reactor", &self.reactor)
+            .field("provider_environment", &environment)
+            .finish()
+    }
 }
 
 /// How many accepted runs have not reached a terminal state.
@@ -81,7 +107,7 @@ impl RunActivity {
         let (Ok(previous) | Err(previous)) =
             self.inner
                 .active
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
                     Some(active.saturating_sub(1))
                 });
         debug_assert!(previous > 0, "a run finished without being active");
@@ -136,10 +162,21 @@ impl RuntimeRegistry {
     /// long as any run it started may still be live.
     #[must_use]
     pub fn new(reactor: Handle) -> Self {
+        Self::with_provider_environment(reactor, BTreeMap::new())
+    }
+
+    /// An empty registry with provider-specific environment variables applied
+    /// to authentication probes, runs, and session interruption.
+    #[must_use]
+    pub fn with_provider_environment(
+        reactor: Handle,
+        provider_environment: BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Self {
         Self {
             runs: Arc::default(),
             activity: RunActivity::default(),
             reactor,
+            provider_environment: Arc::new(provider_environment),
         }
     }
 
@@ -190,10 +227,17 @@ impl RuntimeRegistry {
 
     pub async fn probe_providers(&self) -> Vec<agency_proxy_protocol::ProviderStatus> {
         let reactor = &self.reactor;
+        let provider_environment = &self.provider_environment;
         futures::future::join_all(
             [Agent::Claude, Agent::Codex, Agent::Copilot, Agent::Grok].map(|agent| async move {
                 let probe = Probe::run(agent, reactor).await;
-                let auth = AuthStatus::check(agent, reactor).await;
+                let environment = provider_environment.get(agent_name(agent));
+                let auth = AuthStatus::check_with_env(
+                    agent,
+                    environment.into_iter().flat_map(|values| values.iter()),
+                    reactor,
+                )
+                .await;
                 let installed =
                     !matches!(probe, Err(agent_abstraction::Error::NotInstalled { .. }));
                 let probe = probe.ok();
@@ -259,7 +303,8 @@ impl RuntimeRegistry {
         if self.runs.read().await.contains_key(&run_id) {
             return Err(RuntimeError::Conflict);
         }
-        let request = build_request(spec.clone())?;
+        let provider_environment = self.provider_environment.get(&spec.provider);
+        let request = build_request(spec.clone(), provider_environment)?;
         let mut run = agent_abstraction::stream(&request, &self.reactor)
             .map_err(|error| RuntimeError::Start(error.to_string()))?;
         let control = run.control();
@@ -457,6 +502,11 @@ impl RuntimeRegistry {
         let mut request = Request::new(agent, "")
             .resume(session_id)
             .permission(Permission::ReadOnly);
+        if let Some(environment) = self.provider_environment.get(provider) {
+            for (name, value) in environment {
+                request = request.env(name, value);
+            }
+        }
         if let Some(binary) = binary.filter(|value| !value.is_empty()) {
             request = request.bin(binary);
         }
@@ -664,7 +714,10 @@ fn agent_for_provider(provider: &str) -> Result<Agent, RuntimeError> {
     }
 }
 
-fn build_request(spec: RunRequest) -> Result<Request, RuntimeError> {
+fn build_request(
+    spec: RunRequest,
+    provider_environment: Option<&BTreeMap<String, String>>,
+) -> Result<Request, RuntimeError> {
     let agent = agent_for_provider(&spec.provider)?;
     let permission = match spec.permission.as_str() {
         "read_only" | "read-only" => Permission::ReadOnly,
@@ -716,7 +769,7 @@ fn build_request(spec: RunRequest) -> Result<Request, RuntimeError> {
     if spec.interactive {
         request = request.interactive();
     }
-    for (name, value) in spec.environment {
+    for (name, value) in merged_environment(provider_environment, spec.environment) {
         request = request.env(name, value);
     }
     if !spec.unchecked_args.is_empty() {
@@ -725,9 +778,62 @@ fn build_request(spec: RunRequest) -> Result<Request, RuntimeError> {
     Ok(request)
 }
 
+fn merged_environment(
+    provider_environment: Option<&BTreeMap<String, String>>,
+    request_environment: BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut environment = provider_environment.cloned().unwrap_or_default();
+    environment.extend(request_environment);
+    environment
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_debug_redacts_provider_environment_values() {
+        let reactor = nagoya::reactor::Reactor::start().expect("reactor should start");
+        let registry = RuntimeRegistry::with_provider_environment(
+            reactor.handle(),
+            BTreeMap::from([(
+                "claude".into(),
+                BTreeMap::from([("ANTHROPIC_API_KEY".into(), "daemon-secret".into())]),
+            )]),
+        );
+
+        let debug = format!("{registry:?}");
+        assert!(!debug.contains("daemon-secret"));
+        assert!(debug.contains("ANTHROPIC_API_KEY"));
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn daemon_environment_is_merged_with_per_run_overrides() {
+        let daemon = BTreeMap::from([
+            ("ANTHROPIC_API_KEY".into(), "daemon-secret".into()),
+            ("ANTHROPIC_BASE_URL".into(), "https://daemon.test".into()),
+        ]);
+        let per_run = BTreeMap::from([
+            ("ANTHROPIC_API_KEY".into(), "request-secret".into()),
+            ("ENABLE_PROMPT_CACHING_1H".into(), "1".into()),
+        ]);
+
+        let merged = merged_environment(Some(&daemon), per_run);
+
+        assert_eq!(
+            merged.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("request-secret")
+        );
+        assert_eq!(
+            merged.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("https://daemon.test")
+        );
+        assert_eq!(
+            merged.get("ENABLE_PROMPT_CACHING_1H").map(String::as_str),
+            Some("1")
+        );
+    }
 
     #[test]
     fn replay_journal_is_bounded_and_tracks_expired_sequence() {

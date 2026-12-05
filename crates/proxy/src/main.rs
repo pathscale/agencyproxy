@@ -6,7 +6,7 @@ use clap::Parser;
 use futures::{channel::oneshot, future::select};
 use nagoya::reactor::{Handle, Reactor, block_on_with};
 use nagoya::signal::{Signal, SignalKind};
-use std::{path::PathBuf, pin::pin, process::ExitCode};
+use std::{collections::BTreeMap, path::PathBuf, pin::pin, process::ExitCode};
 
 #[derive(Debug, Parser)]
 #[command(name = "agency-proxy", version, about)]
@@ -47,6 +47,7 @@ fn main() -> ExitCode {
                     .socket
                     .expect("clap requires either --config or --socket"),
             },
+            provider_environment: BTreeMap::new(),
         },
     };
     let stopped = match &config.connection {
@@ -68,7 +69,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = nagoya::block_on(serve(config.connection, &reactor.handle(), stopped));
+    let result = nagoya::block_on(serve(
+        config.connection,
+        config.provider_environment,
+        &reactor.handle(),
+        stopped,
+    ));
     drop(reactor);
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -153,10 +159,12 @@ fn termination() -> std::io::Result<oneshot::Receiver<()>> {
 
 async fn serve(
     connection: ConnectionConfig,
+    provider_environment: BTreeMap<String, BTreeMap<String, String>>,
     reactor: &Handle,
     stopped: Option<oneshot::Receiver<()>>,
 ) -> Result<(), String> {
-    let registry = RuntimeRegistry::new(reactor.clone());
+    let registry =
+        RuntimeRegistry::with_provider_environment(reactor.clone(), provider_environment);
     match connection {
         ConnectionConfig::Unix { socket } => serve_unix(socket, registry, reactor).await,
         ConnectionConfig::WebSocket {

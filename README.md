@@ -53,6 +53,13 @@ in a file:
 your-secret-provider render-config | agency-proxy --config -
 ```
 
+The config can carry provider-specific credentials that the daemon applies to
+probes, runs, and session interruption without returning them over IPC:
+
+```json
+{"connection":{"type":"unix","socket":"/path/to/agent.sock"},"providerEnvironment":{"claude":{"ANTHROPIC_API_KEY":"..."}}}
+```
+
 `--config -` reads JSON to EOF from stdin and validates it before opening a
 socket. The secret provider command above is a placeholder; use the approved
 provider for the environment. Do not put config values in command arguments.

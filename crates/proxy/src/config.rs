@@ -1,17 +1,19 @@
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::PathBuf};
+use std::{collections::BTreeMap, fmt, net::SocketAddr, path::PathBuf};
 use thiserror::Error;
 
 const MIN_AUTHENTICATION_KEY_BYTES: usize = 32;
 const MAX_STDIN_CONFIG_BYTES: usize = 1024 * 1024;
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProxyConfig {
     pub connection: ConnectionConfig,
+    #[serde(default)]
+    pub provider_environment: BTreeMap<String, BTreeMap<String, String>>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
@@ -44,6 +46,67 @@ pub enum ConfigError {
     WeakAuthenticationKey,
     #[error("allowed WebSocket origins must begin with http:// or https://, got {0}")]
     InvalidOrigin(String),
+    #[error("unsupported provider in provider environment: {0}")]
+    UnsupportedProvider(String),
+    #[error("environment variable {variable} is not allowed for provider {provider}")]
+    DisallowedEnvironmentVariable { provider: String, variable: String },
+    #[error("environment variable {variable} has an invalid value for provider {provider}")]
+    InvalidEnvironmentValue { provider: String, variable: String },
+}
+
+impl fmt::Debug for ProxyConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProxyConfig")
+            .field("connection", &self.connection)
+            .field(
+                "provider_environment",
+                &RedactedProviderEnvironment(&self.provider_environment),
+            )
+            .finish()
+    }
+}
+
+impl fmt::Debug for ConnectionConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unix { socket } => formatter
+                .debug_struct("Unix")
+                .field("socket", socket)
+                .finish(),
+            Self::WebSocket {
+                address,
+                allowed_origins,
+                ..
+            } => formatter
+                .debug_struct("WebSocket")
+                .field("address", address)
+                .field("authentication_key", &"[REDACTED]")
+                .field("allowed_origins", allowed_origins)
+                .finish(),
+        }
+    }
+}
+
+struct RedactedProviderEnvironment<'a>(&'a BTreeMap<String, BTreeMap<String, String>>);
+
+impl fmt::Debug for RedactedProviderEnvironment<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = self
+            .0
+            .iter()
+            .map(|(provider, environment)| {
+                (
+                    provider,
+                    environment
+                        .keys()
+                        .map(|variable| (variable, "[REDACTED]"))
+                        .collect::<BTreeMap<_, _>>(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        redacted.fmt(formatter)
+    }
 }
 
 impl ProxyConfig {
@@ -66,6 +129,24 @@ impl ProxyConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        for (provider, environment) in &self.provider_environment {
+            let allowed = allowed_environment_variables(provider)
+                .ok_or_else(|| ConfigError::UnsupportedProvider(provider.clone()))?;
+            for (variable, value) in environment {
+                if !allowed.contains(&variable.as_str()) {
+                    return Err(ConfigError::DisallowedEnvironmentVariable {
+                        provider: provider.clone(),
+                        variable: variable.clone(),
+                    });
+                }
+                if value.is_empty() || value.contains('\0') {
+                    return Err(ConfigError::InvalidEnvironmentValue {
+                        provider: provider.clone(),
+                        variable: variable.clone(),
+                    });
+                }
+            }
+        }
         let ConnectionConfig::WebSocket {
             address,
             authentication_key,
@@ -91,6 +172,31 @@ impl ProxyConfig {
             return Err(ConfigError::InvalidOrigin(origin.clone()));
         }
         Ok(())
+    }
+}
+
+fn allowed_environment_variables(provider: &str) -> Option<&'static [&'static str]> {
+    match provider {
+        "claude" => Some(&[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CONFIG_DIR",
+        ]),
+        "codex" => Some(&[
+            "CODEX_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "CODEX_HOME",
+        ]),
+        "copilot" => Some(&[
+            "COPILOT_GITHUB_TOKEN",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "XDG_CONFIG_HOME",
+        ]),
+        "grok" => Some(&["XAI_API_KEY", "GROK_HOME"]),
+        _ => None,
     }
 }
 
@@ -166,6 +272,7 @@ mod tests {
                 authentication_key: KEY.into(),
                 allowed_origins: Vec::new(),
             },
+            provider_environment: BTreeMap::new(),
         };
         assert!(matches!(
             public.validate(),
@@ -178,10 +285,114 @@ mod tests {
                 authentication_key: "short".into(),
                 allowed_origins: Vec::new(),
             },
+            provider_environment: BTreeMap::new(),
         };
         assert!(matches!(
             weak.validate(),
             Err(ConfigError::WeakAuthenticationKey)
         ));
+    }
+
+    #[test]
+    fn parses_and_validates_provider_environment() {
+        let config: ProxyConfig = serde_json::from_str(
+            r#"{"connection":{"type":"unix","socket":"/tmp/agency-proxy.sock"},"providerEnvironment":{"claude":{"ANTHROPIC_API_KEY":"claude-secret"},"codex":{"OPENAI_BASE_URL":"https://example.test"},"copilot":{"GH_TOKEN":"copilot-secret"},"grok":{"XAI_API_KEY":"grok-secret"}}}"#,
+        )
+        .expect("provider environment should parse");
+        config
+            .validate()
+            .expect("allowed variables should validate");
+        assert_eq!(config.provider_environment.len(), 4);
+    }
+
+    #[test]
+    fn accepts_every_allowed_provider_environment_variable() {
+        let provider_environment = ["claude", "codex", "copilot", "grok"]
+            .into_iter()
+            .map(|provider| {
+                let environment = allowed_environment_variables(provider)
+                    .expect("known provider should have allowed variables")
+                    .iter()
+                    .map(|variable| ((*variable).into(), "configured".into()))
+                    .collect();
+                (provider.into(), environment)
+            })
+            .collect();
+        let config = ProxyConfig {
+            connection: ConnectionConfig::Unix {
+                socket: "/tmp/agency-proxy.sock".into(),
+            },
+            provider_environment,
+        };
+
+        config
+            .validate()
+            .expect("every allowlisted variable should validate");
+    }
+
+    #[test]
+    fn rejects_unknown_provider_and_environment_variable() {
+        let mut config: ProxyConfig = serde_json::from_str(
+            r#"{"connection":{"type":"unix","socket":"/tmp/agency-proxy.sock"},"providerEnvironment":{"other":{"API_KEY":"secret"}}}"#,
+        )
+        .expect("config should parse before semantic validation");
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::UnsupportedProvider(provider)) if provider == "other"
+        ));
+
+        config.provider_environment = BTreeMap::from([(
+            "claude".into(),
+            BTreeMap::from([("UNSAFE_VARIABLE".into(), "secret".into())]),
+        )]);
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::DisallowedEnvironmentVariable { provider, variable })
+                if provider == "claude" && variable == "UNSAFE_VARIABLE"
+        ));
+    }
+
+    #[test]
+    fn rejects_empty_or_nul_provider_environment_values_without_exposing_them() {
+        let mut config: ProxyConfig = serde_json::from_str(
+            r#"{"connection":{"type":"unix","socket":"/tmp/agency-proxy.sock"}}"#,
+        )
+        .expect("config should parse");
+        for value in [String::new(), "secret\0suffix".into()] {
+            config.provider_environment = BTreeMap::from([(
+                "claude".into(),
+                BTreeMap::from([("ANTHROPIC_API_KEY".into(), value.clone())]),
+            )]);
+            let error = config.validate().expect_err("invalid value should fail");
+            let message = error.to_string();
+            assert!(matches!(
+                error,
+                ConfigError::InvalidEnvironmentValue { provider, variable }
+                    if provider == "claude" && variable == "ANTHROPIC_API_KEY"
+            ));
+            if !value.is_empty() {
+                assert!(!message.contains(&value));
+            }
+        }
+    }
+
+    #[test]
+    fn debug_redacts_authentication_and_provider_credentials() {
+        let config: ProxyConfig = serde_json::from_str(&format!(
+            r#"{{"connection":{{"type":"web_socket","address":"127.0.0.1:17820","authenticationKey":"{KEY}"}},"providerEnvironment":{{"claude":{{"ANTHROPIC_API_KEY":"provider-secret"}}}}}}"#
+        ))
+        .expect("config should parse");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains(KEY));
+        assert!(!debug.contains("provider-secret"));
+        assert_eq!(debug.matches("[REDACTED]").count(), 2);
+    }
+
+    #[test]
+    fn rejects_unknown_top_level_fields() {
+        assert!(serde_json::from_str::<ProxyConfig>(
+            r#"{"connection":{"type":"unix","socket":"/tmp/agency-proxy.sock"},"providerEnvironmnt":{}}"#
+        )
+        .is_err());
     }
 }
