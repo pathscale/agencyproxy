@@ -40,6 +40,7 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "${CARGO_REGISTRY_TOKEN:-}" ] || { echo "CARGO_REGISTRY_TOKEN is required" >&2; exit 1; }
+          cargo generate-lockfile
           version=$(cargo pkgid -p agency-proxy-protocol | sed -nE 's/.*[@#]([0-9][^@#]*)$/\1/p')
           [ -n "$version" ] || { echo "could not read workspace version from cargo pkgid" >&2; exit 1; }
           for crate in agency-proxy-protocol agency-proxy-client agency-proxy; do
