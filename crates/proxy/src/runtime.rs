@@ -1,8 +1,8 @@
 use crate::{broadcast, flag::Flag};
 use agency_proxy_protocol::{ApprovalDecision, RunEvent, RunId, RunRequest, RunSnapshot, RunState};
 use agent_abstraction::{
-    Agent, AuthState, AuthStatus, Decision, Event, Permission, Probe, Request, VersionStatus,
-    interrupt,
+    Agent, AuthState, AuthStatus, Decision, EnvPolicy, Event, Permission, Probe, Request,
+    VersionStatus, interrupt,
 };
 use futures::{
     channel::oneshot,
@@ -195,49 +195,105 @@ impl RuntimeRegistry {
 
     pub async fn account_usage(&self) -> Vec<agency_proxy_protocol::ProviderAccountUsage> {
         let reactor = &self.reactor;
-        futures::future::join_all(
-            [Agent::Claude, Agent::Codex, Agent::Copilot, Agent::Grok].map(|agent| async move {
-                let provider = agent_name(agent).to_string();
-                if !agent.reports_account_usage() {
+        futures::future::join_all(PROVIDER_IDS.map(|provider_id| async move {
+            let provider = provider_id.to_string();
+            let Ok(agent) = agent_for_provider(provider_id) else {
+                unreachable!("PROVIDER_IDS lists only known providers");
+            };
+            if provider_id == "claude-api" {
+                return agency_proxy_protocol::ProviderAccountUsage {
+                    provider,
+                    supported: false,
+                    usage: None,
+                    error: Some("API credit balance is not exposed by the Claude CLI".into()),
+                };
+            }
+            if agent == Agent::Gemini {
+                let live = agent.account_usage(reactor).await;
+                let swap = gemini_agy_core_usage();
+                if let (Ok(usage), Some(swap_val)) = (&live, &swap) {
+                    let mut val = serde_json::to_value(usage).unwrap_or_default();
+                    if let Some(obj) = val.as_object_mut() {
+                        if let Some(accounts) = swap_val.get("accounts") {
+                            obj.insert("agySwapAccounts".to_string(), accounts.clone());
+                        }
+                        if let Some(email) = swap_val.get("active_email") {
+                            obj.insert("email".to_string(), email.clone());
+                        }
+                        if let Some(plan) = swap_val.get("plan") {
+                            obj.insert("plan".to_string(), plan.clone());
+                        }
+                    }
                     return agency_proxy_protocol::ProviderAccountUsage {
                         provider,
-                        supported: false,
-                        usage: None,
+                        supported: true,
+                        usage: Some(val),
                         error: None,
                     };
                 }
-                match agent.account_usage(reactor).await {
-                    Ok(usage) => agency_proxy_protocol::ProviderAccountUsage {
+                if let Some(swap_val) = swap {
+                    return agency_proxy_protocol::ProviderAccountUsage {
                         provider,
                         supported: true,
-                        usage: serde_json::to_value(usage).ok(),
+                        usage: Some(swap_val),
                         error: None,
-                    },
-                    Err(error) => agency_proxy_protocol::ProviderAccountUsage {
-                        provider,
-                        supported: true,
-                        usage: None,
-                        error: Some(error.to_string()),
-                    },
+                    };
                 }
-            }),
-        )
+            }
+            if !agent.reports_account_usage() {
+                return agency_proxy_protocol::ProviderAccountUsage {
+                    provider,
+                    supported: false,
+                    usage: None,
+                    error: None,
+                };
+            }
+            match agent.account_usage(reactor).await {
+                Ok(usage) => agency_proxy_protocol::ProviderAccountUsage {
+                    provider,
+                    supported: true,
+                    usage: serde_json::to_value(usage).ok(),
+                    error: None,
+                },
+                Err(error) => agency_proxy_protocol::ProviderAccountUsage {
+                    provider,
+                    supported: true,
+                    usage: None,
+                    error: Some(error.to_string()),
+                },
+            }
+        }))
         .await
     }
 
     pub async fn probe_providers(&self) -> Vec<agency_proxy_protocol::ProviderStatus> {
         let reactor = &self.reactor;
         let provider_environment = &self.provider_environment;
-        futures::future::join_all(
-            [Agent::Claude, Agent::Codex, Agent::Copilot, Agent::Grok].map(|agent| async move {
+        futures::future::join_all(PROVIDER_IDS.map(|provider_id| async move {
+            let Ok(agent) = agent_for_provider(provider_id) else {
+                unreachable!("PROVIDER_IDS lists only known providers");
+            };
+            {
                 let probe = Probe::run(agent, reactor).await;
-                let environment = provider_environment.get(agent_name(agent));
-                let auth = AuthStatus::check_with_env(
-                    agent,
-                    environment.into_iter().flat_map(|values| values.iter()),
-                    reactor,
-                )
-                .await;
+                let environment = effective_environment(provider_environment, provider_id);
+                let claude_api_key_missing = provider_id == "claude-api"
+                    && !environment
+                        .as_ref()
+                        .is_some_and(|values| values.contains_key("ANTHROPIC_API_KEY"));
+                let environment_pairs = environment.iter().flat_map(|values| values.iter());
+                let auth = if provider_id == "claude" {
+                    // Ask the subscription login, never an inherited API key.
+                    AuthStatus::check_bin_with_env_removed(
+                        agent,
+                        agent.bin(),
+                        environment_pairs,
+                        CLAUDE_CREDENTIAL_VARIABLES,
+                        reactor,
+                    )
+                    .await
+                } else {
+                    AuthStatus::check_with_env(agent, environment_pairs, reactor).await
+                };
                 let installed =
                     !matches!(probe, Err(agent_abstraction::Error::NotInstalled { .. }));
                 let probe = probe.ok();
@@ -247,32 +303,65 @@ impl RuntimeRegistry {
                 let outdated = probe
                     .as_ref()
                     .is_some_and(|value| matches!(value.status, VersionStatus::Older));
-                let (auth_state, detail, auth_method, account, plan, login_hint) = match auth {
-                    Ok(status) => (
-                        match status.state {
-                            AuthState::LoggedIn => "logged_in",
-                            AuthState::LoggedOut => "logged_out",
-                            AuthState::Unknown => "unknown",
-                            _ => "unknown",
+                let (auth_state, detail, auth_method, mut account, mut plan, login_hint) =
+                    match auth {
+                        Ok(status) => (
+                            match status.state {
+                                AuthState::LoggedIn => "logged_in",
+                                AuthState::LoggedOut => "logged_out",
+                                AuthState::Unknown => "unknown",
+                                _ => "unknown",
+                            }
+                            .to_string(),
+                            status.detail,
+                            status.method,
+                            status.account,
+                            status.plan,
+                            status.login_hint.to_string(),
+                        ),
+                        Err(error) => (
+                            "unknown".into(),
+                            error.to_string(),
+                            None,
+                            None,
+                            None,
+                            String::new(),
+                        ),
+                    };
+                if agent == Agent::Gemini
+                    && (account.is_none() || plan.is_none())
+                    && let Some((swap_email, swap_plan)) = gemini_agy_core_active_identity()
+                {
+                    if account.is_none() {
+                        account = Some(swap_email);
+                    }
+                    if plan.is_none() {
+                        plan = swap_plan;
+                    }
+                }
+                let mut auth_state = auth_state;
+                let mut detail = detail;
+                let mut auth_method = auth_method;
+                let mut login_hint = login_hint;
+                let models = claude_models(provider_id, agent);
+                match provider_id {
+                    "claude" => auth_method = Some("subscription".into()),
+                    "claude-api" => {
+                        auth_method = Some("api_key".into());
+                        if claude_api_key_missing {
+                            auth_state = "logged_out".into();
+                            detail = "ANTHROPIC_API_KEY is not configured for claude-api".into();
+                            login_hint = "set ANTHROPIC_API_KEY for claude-api".into();
+                            account = None;
+                            plan = None;
+                        } else {
+                            auth_state = "logged_in".into();
                         }
-                        .to_string(),
-                        status.detail,
-                        status.method,
-                        status.account,
-                        status.plan,
-                        status.login_hint.to_string(),
-                    ),
-                    Err(error) => (
-                        "unknown".into(),
-                        error.to_string(),
-                        None,
-                        None,
-                        None,
-                        String::new(),
-                    ),
-                };
+                    }
+                    _ => {}
+                }
                 agency_proxy_protocol::ProviderStatus {
-                    provider: agent_name(agent).into(),
+                    provider: provider_id.into(),
                     installed,
                     version,
                     outdated,
@@ -282,9 +371,10 @@ impl RuntimeRegistry {
                     account,
                     plan,
                     login_hint,
+                    models,
                 }
-            }),
-        )
+            }
+        }))
         .await
     }
 
@@ -303,8 +393,60 @@ impl RuntimeRegistry {
         if self.runs.read().await.contains_key(&run_id) {
             return Err(RuntimeError::Conflict);
         }
-        let provider_environment = self.provider_environment.get(&spec.provider);
-        let request = build_request(spec.clone(), provider_environment)?;
+        let provider_environment =
+            effective_environment(&self.provider_environment, &spec.provider);
+        let mut request = build_request(spec.clone(), provider_environment.as_ref())?;
+        let mut gemini_harvest: Option<String> = None;
+        if spec.provider == "gemini"
+            && let Ok(paths) = agy_core::Paths::detect()
+        {
+            let store = agy_core::Store::new(paths.clone());
+            let vault = agy_core::Vault::new(paths.clone());
+            if let Ok(accounts) = store.load()
+                && !accounts.is_empty()
+            {
+                let requested = spec
+                    .environment
+                    .get("AGY_ACCOUNT")
+                    .or_else(|| {
+                        provider_environment
+                            .as_ref()
+                            .and_then(|e| e.get("AGY_ACCOUNT"))
+                    })
+                    .map(String::as_str);
+                let selected_email = requested
+                    .and_then(|email| accounts.resolve(email).map(ToString::to_string))
+                    .or_else(|| {
+                        let settings = store.load_settings().unwrap_or_default();
+                        agy_core::policy::recommend(
+                            &accounts,
+                            accounts.order.first().map(String::as_str),
+                            Some(agy_core::ModelFamily::Gemini),
+                            settings.default_policy,
+                            settings.min_remaining_pct,
+                            None,
+                            agy_core::wall_unix_secs(),
+                        )
+                        .selected_email
+                    });
+                if let Some(email) = selected_email
+                    && let Ok(prep) =
+                        agy_core::prepare_isolated_agy_env(&paths, &store, &vault, &email)
+                {
+                    if spec.binary.is_none() {
+                        request = request.bin(prep.agy_bin);
+                    }
+                    request = request
+                        .env("HOME", prep.overlay_home)
+                        .env("WSL_INTEROP", "1")
+                        .env("AGY_SWAP_SKIP_SYNC", "1")
+                        .env("CARGO_HOME", prep.cargo_home)
+                        .env("RUSTUP_HOME", prep.rustup_home)
+                        .env("GIT_CONFIG_GLOBAL", prep.git_config_global);
+                    gemini_harvest = Some(prep.email);
+                }
+            }
+        }
         let mut run = agent_abstraction::stream(&request, &self.reactor)
             .map_err(|error| RuntimeError::Start(error.to_string()))?;
         let control = run.control();
@@ -366,6 +508,13 @@ impl RuntimeRegistry {
                     // skipped Codex `turn/interrupt`, leaving the server-owned
                     // turn alive after AgencyProxy reported it canceled.
                     let _ = run.cancel().await;
+                    if let Some(email) = gemini_harvest.as_deref()
+                        && let Ok(paths) = agy_core::Paths::detect()
+                    {
+                        let store = agy_core::Store::new(paths.clone());
+                        let vault = agy_core::Vault::new(paths.clone());
+                        let _ = agy_core::harvest_overlay_home(&paths, &store, &vault, email);
+                    }
                     registry
                         .publish_error(&run_id, "the run was canceled".into(), RunState::Canceled)
                         .await;
@@ -374,7 +523,15 @@ impl RuntimeRegistry {
                 let Some(event) = event else { break };
                 registry.publish_provider(&run_id, event).await;
             }
-            match run.finish().await {
+            let finish_res = run.finish().await;
+            if let Some(email) = gemini_harvest.as_deref()
+                && let Ok(paths) = agy_core::Paths::detect()
+            {
+                let store = agy_core::Store::new(paths.clone());
+                let vault = agy_core::Vault::new(paths.clone());
+                let _ = agy_core::harvest_overlay_home(&paths, &store, &vault, email);
+            }
+            match finish_res {
                 Ok(outcome) => {
                     let state = if outcome.is_ok() {
                         RunState::Completed
@@ -502,11 +659,12 @@ impl RuntimeRegistry {
         let mut request = Request::new(agent, "")
             .resume(session_id)
             .permission(Permission::ReadOnly);
-        if let Some(environment) = self.provider_environment.get(provider) {
+        if let Some(environment) = effective_environment(&self.provider_environment, provider) {
             for (name, value) in environment {
                 request = request.env(name, value);
             }
         }
+        request = apply_claude_billing(request, provider);
         if let Some(binary) = binary.filter(|value| !value.is_empty()) {
             request = request.bin(binary);
         }
@@ -695,21 +853,96 @@ fn push_journal(
     }
 }
 
-fn agent_name(agent: Agent) -> &'static str {
-    match agent {
-        Agent::Claude => "claude",
-        Agent::Codex => "codex",
-        Agent::Copilot => "copilot",
-        Agent::Grok => "grok",
+/// Every provider id the proxy reports, in listing order. `claude` and
+/// `claude-api` are the same binary billed differently.
+const PROVIDER_IDS: [&str; 6] = ["claude", "claude-api", "codex", "copilot", "grok", "gemini"];
+
+/// Variables that decide whether the Claude CLI bills API credits.
+const CLAUDE_CREDENTIAL_VARIABLES: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+
+/// The environment a provider actually receives from the daemon config.
+///
+/// `claude` never carries a credential variable. `claude-api` takes its own
+/// entry, falling back to the deprecated `claude.ANTHROPIC_API_KEY`.
+fn effective_environment(
+    all: &BTreeMap<String, BTreeMap<String, String>>,
+    provider: &str,
+) -> Option<BTreeMap<String, String>> {
+    match provider {
+        "claude" => all.get("claude").map(|environment| {
+            let mut environment = environment.clone();
+            for name in CLAUDE_CREDENTIAL_VARIABLES {
+                environment.remove(*name);
+            }
+            environment
+        }),
+        "claude-api" => {
+            let mut environment = all.get("claude-api").cloned().unwrap_or_default();
+            if !environment.contains_key("ANTHROPIC_API_KEY")
+                && let Some(key) = all
+                    .get("claude")
+                    .and_then(|legacy| legacy.get("ANTHROPIC_API_KEY"))
+            {
+                static NOTE: std::sync::Once = std::sync::Once::new();
+                NOTE.call_once(|| {
+                    eprintln!(
+                        "agency-proxy: providerEnvironment.claude.ANTHROPIC_API_KEY is deprecated; \
+                         move it to providerEnvironment[\"claude-api\"]"
+                    );
+                });
+                environment.insert("ANTHROPIC_API_KEY".into(), key.clone());
+            }
+            (!environment.is_empty()).then_some(environment)
+        }
+        other => all.get(other).cloned(),
     }
+}
+
+/// Stop the Claude child from inheriting a credential from the daemon's own
+/// environment. `claude-api` passes its key explicitly, so neither provider
+/// needs the inherited one.
+fn apply_claude_billing(request: Request, provider: &str) -> Request {
+    if !matches!(provider, "claude" | "claude-api") {
+        return request;
+    }
+    let inherited = Agent::Claude
+        .essential_env()
+        .into_iter()
+        .filter(|name| !CLAUDE_CREDENTIAL_VARIABLES.contains(name))
+        .map(String::from)
+        .collect();
+    request.env_policy(EnvPolicy::Only(inherited))
+}
+
+/// The models a Claude provider offers, tagged with how that provider bills.
+/// Uses the crate's compiled catalogue because the CLI cannot list models
+/// headlessly. Other providers report none.
+fn claude_models(provider: &str, agent: Agent) -> Vec<agency_proxy_protocol::ProviderModel> {
+    let billing = match provider {
+        "claude" => "subscription",
+        "claude-api" => "api",
+        _ => return Vec::new(),
+    };
+    agent
+        .models()
+        .into_iter()
+        .filter(|model| !model.is_retired())
+        .map(|model| agency_proxy_protocol::ProviderModel {
+            id: model.id.to_string(),
+            label: model.name.to_string(),
+            billing: billing.into(),
+        })
+        .collect()
 }
 
 fn agent_for_provider(provider: &str) -> Result<Agent, RuntimeError> {
     match provider {
         "claude" => Ok(Agent::Claude),
+        "claude-api" => Ok(Agent::ClaudeApi),
         "codex" => Ok(Agent::Codex),
         "copilot" => Ok(Agent::Copilot),
         "grok" => Ok(Agent::Grok),
+        "gemini" => Ok(Agent::Gemini),
         other => Err(RuntimeError::Provider(other.into())),
     }
 }
@@ -769,9 +1002,22 @@ fn build_request(
     if spec.interactive {
         request = request.interactive();
     }
-    for (name, value) in merged_environment(provider_environment, spec.environment) {
+    let mut merged = merged_environment(provider_environment, spec.environment);
+    if spec.provider == "claude" {
+        // Subscription billing: no credential variable may reach the child.
+        for name in CLAUDE_CREDENTIAL_VARIABLES {
+            merged.remove(*name);
+        }
+    }
+    if spec.provider == "claude-api" && !merged.contains_key("ANTHROPIC_API_KEY") {
+        return Err(RuntimeError::Start(
+            "claude-api requires ANTHROPIC_API_KEY in providerEnvironment[\"claude-api\"]".into(),
+        ));
+    }
+    for (name, value) in merged {
         request = request.env(name, value);
     }
+    request = apply_claude_billing(request, &spec.provider);
     if !spec.unchecked_args.is_empty() {
         request = request.unchecked_args(spec.unchecked_args);
     }
@@ -785,6 +1031,53 @@ fn merged_environment(
     let mut environment = provider_environment.cloned().unwrap_or_default();
     environment.extend(request_environment);
     environment
+}
+
+fn gemini_agy_core_active_identity() -> Option<(String, Option<String>)> {
+    let paths = agy_core::Paths::detect().ok()?;
+    let store = agy_core::Store::new(paths);
+    let accounts = store.load().ok()?;
+    let active_email = accounts.order.first()?.clone();
+    let plan = accounts
+        .get(&active_email)
+        .and_then(|acc| acc.quota.as_ref())
+        .and_then(|q| q.plan_tier.clone());
+    Some((active_email, plan))
+}
+
+fn gemini_agy_core_usage() -> Option<serde_json::Value> {
+    let paths = agy_core::Paths::detect().ok()?;
+    let store = agy_core::Store::new(paths);
+    let accounts = store.load().ok()?;
+    if accounts.by_email.is_empty() {
+        return None;
+    }
+    let active_email = accounts.order.first().map(String::as_str);
+    let active_acc = active_email.and_then(|email| accounts.get(email));
+    let active_plan = active_acc
+        .and_then(|acc| acc.quota.as_ref())
+        .and_then(|q| q.plan_tier.as_deref());
+    let entries: Vec<serde_json::Value> = accounts
+        .by_email
+        .values()
+        .map(|acc| {
+            let gemini_pool = acc.quota.as_ref().map(|q| &q.gemini);
+            let plan_tier = acc.quota.as_ref().and_then(|q| q.plan_tier.as_deref());
+            serde_json::json!({
+                "email": acc.email,
+                "active": active_email == Some(acc.email.as_str()),
+                "tier": plan_tier,
+                "gemini_5h_pct": gemini_pool.and_then(|p| p.five_hour.remaining_pct),
+                "gemini_weekly_pct": gemini_pool.and_then(|p| p.weekly.remaining_pct),
+            })
+        })
+        .collect();
+    Some(serde_json::json!({
+        "source": "agy-swap-rs",
+        "active_email": active_email,
+        "plan": active_plan,
+        "accounts": entries,
+    }))
 }
 
 #[cfg(test)]
@@ -806,6 +1099,81 @@ mod tests {
         assert!(!debug.contains("daemon-secret"));
         assert!(debug.contains("ANTHROPIC_API_KEY"));
         assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn claude_strips_credentials_and_claude_api_reads_its_own_key() {
+        let all = BTreeMap::from([
+            (
+                "claude".to_string(),
+                BTreeMap::from([
+                    ("ANTHROPIC_API_KEY".to_string(), "legacy".to_string()),
+                    ("CLAUDE_CONFIG_DIR".to_string(), "/x".to_string()),
+                ]),
+            ),
+            (
+                "claude-api".to_string(),
+                BTreeMap::from([("ANTHROPIC_API_KEY".to_string(), "own".to_string())]),
+            ),
+        ]);
+        let subscription = effective_environment(&all, "claude").expect("claude env");
+        assert!(!subscription.contains_key("ANTHROPIC_API_KEY"));
+        assert!(subscription.contains_key("CLAUDE_CONFIG_DIR"));
+        let api = effective_environment(&all, "claude-api").expect("claude-api env");
+        assert_eq!(
+            api.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("own")
+        );
+
+        let legacy_only = BTreeMap::from([("claude".to_string(), all["claude"].clone())]);
+        let fallback = effective_environment(&legacy_only, "claude-api").expect("fallback");
+        assert_eq!(
+            fallback.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("legacy")
+        );
+    }
+
+    #[test]
+    fn claude_api_start_requires_a_key_and_claude_drops_per_run_keys() {
+        let spec = |provider: &str, env: BTreeMap<String, String>| RunRequest {
+            provider: provider.into(),
+            model: String::new(),
+            prompt: "hi".into(),
+            is_command: false,
+            system: None,
+            permission: "read_only".into(),
+            effort: None,
+            extra_thinking: None,
+            approvals: false,
+            interactive: false,
+            workspace_roots: Vec::new(),
+            resume_session_id: None,
+            binary: None,
+            environment: env,
+            unchecked_args: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        assert!(build_request(spec("claude-api", BTreeMap::new()), None).is_err());
+        assert!(
+            build_request(
+                spec(
+                    "claude-api",
+                    BTreeMap::from([("ANTHROPIC_API_KEY".into(), "k".into())])
+                ),
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            build_request(
+                spec(
+                    "claude",
+                    BTreeMap::from([("ANTHROPIC_API_KEY".into(), "k".into())])
+                ),
+                None
+            )
+            .is_ok()
+        );
     }
 
     #[test]

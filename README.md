@@ -57,8 +57,30 @@ The config can carry provider-specific credentials that the daemon applies to
 probes, runs, and session interruption without returning them over IPC:
 
 ```json
-{"connection":{"type":"unix","socket":"/path/to/agent.sock"},"providerEnvironment":{"claude":{"ANTHROPIC_API_KEY":"..."}}}
+{"connection":{"type":"unix","socket":"/path/to/agent.sock"},"providerEnvironment":{"claude-api":{"ANTHROPIC_API_KEY":"..."}}}
 ```
+
+### Providers
+
+| Provider id | Binary | Billing | Required env |
+|---|---|---|---|
+| `claude` | `claude` | Claude subscription (OAuth login) | none; `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` are stripped from the child |
+| `claude-api` | `claude` | Anthropic API credits | `ANTHROPIC_API_KEY` in `providerEnvironment["claude-api"]` (`ANTHROPIC_BASE_URL` optional) |
+| `codex` | `codex` | Codex login or API key | optional `CODEX_API_KEY` / `OPENAI_API_KEY` |
+| `copilot` | `copilot` | GitHub Copilot | optional `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN` |
+| `grok` | `grok` | Grok login or API key | optional `XAI_API_KEY` |
+| `gemini` | `agy` | Google login | optional `GEMINI_API_KEY` / `GOOGLE_API_KEY` |
+
+`ProbeProviders` reports `claude` and `claude-api` separately. Each entry has an
+`authMethod` (`subscription` or `api_key`) and a `models` list of
+`{ id, label, billing }` where `billing` is `subscription` or `api`, so a client
+can show which models run on which billing. `claude-api` reports `logged_out`
+with a login hint until a key is configured. `ReadAccountUsage` for `claude-api`
+is unsupported because the Claude CLI does not expose the API credit balance.
+
+`providerEnvironment.claude.ANTHROPIC_API_KEY` is deprecated. It is still
+accepted as a fallback key for `claude-api` only (the daemon logs a one-time
+note) and is never applied to the subscription `claude` provider.
 
 `--config -` reads JSON to EOF from stdin and validates it before opening a
 socket. The secret provider command above is a placeholder; use the approved
@@ -74,3 +96,7 @@ crates in dependency order. Publication does not run a separate remote CI gate.
 All workflows are manual; merging to `master` starts nothing.
 The repository must provide an Actions secret named
 `CARGO_REGISTRY_TOKEN` with permission to publish all three crates.
+
+## Build status
+
+Temporarily broken for outside builds: this depends on private crates (`ekojit`, `ps-codegen`, and the crates.vip registry) that will be open sourced later. Until then it only builds inside the PathScale workspace with those checkouts next to it.

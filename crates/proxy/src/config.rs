@@ -133,7 +133,11 @@ impl ProxyConfig {
             let allowed = allowed_environment_variables(provider)
                 .ok_or_else(|| ConfigError::UnsupportedProvider(provider.clone()))?;
             for (variable, value) in environment {
-                if !allowed.contains(&variable.as_str()) {
+                // Deprecated: `claude.ANTHROPIC_API_KEY` is still accepted, but
+                // only as a fallback source for `claude-api`. It is never
+                // applied to the subscription `claude` provider.
+                let legacy_claude_key = provider == "claude" && variable == "ANTHROPIC_API_KEY";
+                if !legacy_claude_key && !allowed.contains(&variable.as_str()) {
                     return Err(ConfigError::DisallowedEnvironmentVariable {
                         provider: provider.clone(),
                         variable: variable.clone(),
@@ -177,9 +181,12 @@ impl ProxyConfig {
 
 fn allowed_environment_variables(provider: &str) -> Option<&'static [&'static str]> {
     match provider {
-        "claude" => Some(&[
+        // Subscription Claude never receives a credential variable: the
+        // proxy strips them so the OAuth login is always what bills.
+        "claude" => Some(&["CLAUDE_CONFIG_DIR"]),
+        // Same binary, billed to Anthropic API credits.
+        "claude-api" => Some(&[
             "ANTHROPIC_API_KEY",
-            "ANTHROPIC_AUTH_TOKEN",
             "ANTHROPIC_BASE_URL",
             "CLAUDE_CONFIG_DIR",
         ]),
@@ -196,6 +203,13 @@ fn allowed_environment_variables(provider: &str) -> Option<&'static [&'static st
             "XDG_CONFIG_HOME",
         ]),
         "grok" => Some(&["XAI_API_KEY", "GROK_HOME"]),
+        "gemini" => Some(&[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "AGY_ACCOUNT",
+        ]),
         _ => None,
     }
 }
@@ -307,7 +321,7 @@ mod tests {
 
     #[test]
     fn accepts_every_allowed_provider_environment_variable() {
-        let provider_environment = ["claude", "codex", "copilot", "grok"]
+        let provider_environment = ["claude", "claude-api", "codex", "copilot", "grok"]
             .into_iter()
             .map(|provider| {
                 let environment = allowed_environment_variables(provider)

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 0, minor: 4 };
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 0, minor: 5 };
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -219,6 +219,19 @@ pub struct ProviderStatus {
     pub account: Option<String>,
     pub plan: Option<String>,
     pub login_hint: String,
+    /// Models this provider can run, each tagged with how it is billed.
+    /// Empty when the provider offers no discovery. Absent from older peers.
+    #[serde(default)]
+    pub models: Vec<ProviderModel>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModel {
+    pub id: String,
+    pub label: String,
+    /// `"subscription"` or `"api"`.
+    pub billing: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
