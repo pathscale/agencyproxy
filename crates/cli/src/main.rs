@@ -1,0 +1,355 @@
+//! Thin command-line client for a running `agency-proxy` daemon.
+
+use agency_proxy_client::{Client, broadcast::RecvError};
+use agency_proxy_protocol::{
+    ClientMessage, ProviderStatus, RunEvent, RunId, RunRequest, ServerFrame, ServerResponse,
+};
+use clap::{Parser, Subcommand};
+use nagoya::reactor::Reactor;
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+    path::PathBuf,
+    process::ExitCode,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const MAX_SOCKET_PATH_BYTES: usize = 100;
+const APP_DIR: &str = "com.pathscale.agencyzero/agency-proxy";
+
+#[derive(Parser)]
+#[command(name = "agency-proxy-cli", version, about)]
+struct Args {
+    /// Unix socket of the running daemon.
+    #[arg(long, global = true, env = "AZ_PROXY_SOCKET")]
+    socket: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Probe installed providers, their auth state and models.
+    Providers {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read account usage for every provider.
+    Usage {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List runs known to the daemon.
+    Runs {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a run and stream its output.
+    Run(Box<RunArgs>),
+    /// Cancel a run.
+    Cancel { run_id: String },
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    #[arg(long, default_value = "claude-api")]
+    provider: String,
+    /// Model id; empty selects the provider default.
+    #[arg(long, default_value = "")]
+    model: String,
+    /// read_only, plan, edit, auto or bypass.
+    #[arg(long, default_value = "auto")]
+    permission: String,
+    #[arg(long)]
+    effort: Option<String>,
+    #[arg(long)]
+    system: Option<String>,
+    /// Working directory (defaults to the current one).
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    /// Extra workspace directory (repeatable).
+    #[arg(long = "add-dir")]
+    add_dir: Vec<PathBuf>,
+    #[arg(long)]
+    resume: Option<String>,
+    #[arg(long)]
+    run_id: Option<String>,
+    /// Emit every run event as NDJSON.
+    #[arg(long)]
+    json: bool,
+    /// Prompt text; read from stdin when omitted or "-".
+    prompt: Option<String>,
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+fn default_socket() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let base = if cfg!(target_os = "macos") {
+        home.ok_or("HOME is not set")?
+            .join("Library/Application Support")
+    } else {
+        match std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => home.ok_or("HOME is not set")?.join(".config"),
+        }
+    };
+    let path = base.join(APP_DIR).join("runtime.sock");
+    if path.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
+        return Ok(path);
+    }
+    let hash = fnv1a(path.to_string_lossy().as_bytes());
+    Ok(std::env::temp_dir()
+        .join(format!("azp-{hash:016x}"))
+        .join("runtime.sock"))
+}
+
+macro_rules! print_json {
+    ($value:expr) => {
+        println!(
+            "{}",
+            serde_json::to_string_pretty($value).map_err(|error| error.to_string())?
+        )
+    };
+}
+
+fn provider_line(status: &ProviderStatus) -> String {
+    let mut line = format!(
+        "{} installed={} auth_state={} auth_method={}",
+        status.provider,
+        status.installed,
+        status.auth_state,
+        status.auth_method.as_deref().unwrap_or("-")
+    );
+    if !status.models.is_empty() {
+        let models: Vec<String> = status
+            .models
+            .iter()
+            .map(|model| format!("{} [{}]", model.id, model.billing))
+            .collect();
+        line.push_str(&format!(" models={}", models.join(", ")));
+    }
+    line
+}
+
+async fn request(client: &Client, message: ClientMessage) -> Result<ServerResponse, String> {
+    match client.request(message).await.map_err(|e| e.to_string())? {
+        ServerResponse::Error { code, message } => Err(format!("{code:?}: {message}")),
+        response => Ok(response),
+    }
+}
+
+fn unique_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("cli-{nanos:x}-{}", std::process::id())
+}
+
+fn read_prompt(prompt: Option<String>) -> Result<String, String> {
+    match prompt.as_deref() {
+        Some(text) if text != "-" => Ok(text.to_owned()),
+        _ => {
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|error| format!("could not read prompt from stdin: {error}"))?;
+            Ok(text)
+        }
+    }
+}
+
+async fn run(client: &Client, args: RunArgs) -> Result<ExitCode, String> {
+    let prompt = read_prompt(args.prompt)?;
+    let cwd = match args.cwd {
+        Some(dir) => dir,
+        None => std::env::current_dir().map_err(|error| error.to_string())?,
+    };
+    let mut roots = vec![cwd.to_string_lossy().into_owned()];
+    roots.extend(args.add_dir.iter().map(|d| d.to_string_lossy().into_owned()));
+    let run_id = RunId(args.run_id.unwrap_or_else(unique_id));
+    let request_body = RunRequest {
+        provider: args.provider,
+        model: args.model,
+        prompt,
+        is_command: false,
+        system: args.system,
+        permission: args.permission,
+        effort: args.effort,
+        extra_thinking: None,
+        approvals: false,
+        interactive: false,
+        workspace_roots: roots,
+        resume_session_id: args.resume,
+        binary: None,
+        environment: BTreeMap::new(),
+        unchecked_args: Vec::new(),
+        metadata: BTreeMap::new(),
+    };
+    let mut events = client.subscribe();
+    request(
+        client,
+        ClientMessage::StartRun {
+            idempotency_key: format!("start-{}", run_id.0),
+            run_id: run_id.clone(),
+            request: Box::new(request_body),
+        },
+    )
+    .await?;
+    request(
+        client,
+        ClientMessage::AttachRun {
+            run_id: run_id.clone(),
+            after_sequence: 0,
+        },
+    )
+    .await?;
+    let mut stdout = std::io::stdout();
+    loop {
+        let frame = match events.recv().await {
+            Ok(frame) => frame,
+            Err(RecvError::Lagged(missed)) => {
+                eprintln!("warning: missed {missed} event(s)");
+                continue;
+            }
+            Err(RecvError::Closed) => return Err("connection closed before the run ended".into()),
+        };
+        let ServerFrame::Event {
+            run_id: event_run,
+            event,
+            ..
+        } = frame
+        else {
+            continue;
+        };
+        if event_run != run_id {
+            continue;
+        }
+        if args.json {
+            let line = serde_json::to_string(&event).map_err(|error| error.to_string())?;
+            let _ = writeln!(stdout, "{line}");
+            let _ = stdout.flush();
+        }
+        match event {
+            RunEvent::Text(chunk) if !args.json => {
+                let _ = stdout.write_all(chunk.as_bytes());
+                let _ = stdout.flush();
+            }
+            RunEvent::Error(message) if !args.json => eprintln!("error: {message}"),
+            RunEvent::Finished(_) => {
+                if !args.json {
+                    let _ = writeln!(stdout);
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            RunEvent::Failed(message) => {
+                eprintln!("run failed: {message}");
+                return Ok(ExitCode::FAILURE);
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn execute(client: &Client, command: Command) -> Result<ExitCode, String> {
+    match command {
+        Command::Providers { json } => {
+            let ServerResponse::Providers { providers } =
+                request(client, ClientMessage::ProbeProviders).await?
+            else {
+                return Err("unexpected response to ProbeProviders".into());
+            };
+            if json {
+                print_json!(&providers);
+            } else {
+                for status in &providers {
+                    println!("{}", provider_line(status));
+                }
+            }
+        }
+        Command::Usage { json } => {
+            let ServerResponse::AccountUsage { providers } =
+                request(client, ClientMessage::ReadAccountUsage).await?
+            else {
+                return Err("unexpected response to ReadAccountUsage".into());
+            };
+            if json {
+                print_json!(&providers);
+            } else {
+                for entry in &providers {
+                    let state = match (&entry.error, &entry.usage) {
+                        (Some(error), _) => format!("error: {error}"),
+                        (None, Some(usage)) => usage.to_string(),
+                        (None, None) if entry.supported => "no usage reported".into(),
+                        (None, None) => "unsupported".into(),
+                    };
+                    println!("{}: {state}", entry.provider);
+                }
+            }
+        }
+        Command::Runs { json } => {
+            let ServerResponse::Runs { runs } = request(client, ClientMessage::ListRuns).await?
+            else {
+                return Err("unexpected response to ListRuns".into());
+            };
+            if json {
+                print_json!(&runs);
+            } else {
+                for run in &runs {
+                    println!(
+                        "{} {:?} provider={} model={}",
+                        run.run_id.0, run.state, run.provider, run.model
+                    );
+                }
+            }
+        }
+        Command::Run(args) => return run(client, *args).await,
+        Command::Cancel { run_id } => {
+            request(
+                client,
+                ClientMessage::CancelRun {
+                    idempotency_key: format!("cancel-{run_id}"),
+                    run_id: RunId(run_id),
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    let socket = match args.socket.map_or_else(default_socket, Ok) {
+        Ok(socket) => socket,
+        Err(error) => {
+            eprintln!("agency-proxy-cli: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let reactor = match Reactor::start() {
+        Ok(reactor) => reactor,
+        Err(error) => {
+            eprintln!("agency-proxy-cli: could not start reactor: {error:?}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let handle = reactor.handle();
+    let result = nagoya::block_on(async {
+        let client = Client::connect(&socket, &handle)
+            .await
+            .map_err(|error| format!("could not connect to {}: {error}", socket.display()))?;
+        execute(&client, args.command).await
+    });
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("agency-proxy-cli: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

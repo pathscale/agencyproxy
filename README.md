@@ -100,3 +100,23 @@ The repository must provide an Actions secret named
 ## Build status
 
 Temporarily broken for outside builds: this depends on private crates (`ekojit`, `ps-codegen`, and the crates.vip registry) that will be open sourced later. Until then it only builds inside the PathScale workspace with those checkouts next to it.
+
+## CLI client
+
+`agency-proxy-cli` talks to a running `agency-proxy` daemon over its Unix socket,
+so scripts and other apps do not need to implement the framed protocol. The socket
+comes from `--socket` or `AZ_PROXY_SOCKET`, and defaults to the AgencyZero runtime
+socket.
+
+```sh
+agency-proxy-cli providers            # installed, auth state, models with billing
+agency-proxy-cli usage --json
+agency-proxy-cli runs
+echo "Summarize this repo" | agency-proxy-cli run --provider claude-api
+agency-proxy-cli run --provider claude "Explain src/main.rs" --permission read_only
+agency-proxy-cli run --provider gemini --model gemini-2.5-pro --json "Hello"
+agency-proxy-cli cancel <run-id>
+```
+
+`run` streams text to stdout (or NDJSON events with `--json`), prints errors to
+stderr, and exits non-zero if the run fails.

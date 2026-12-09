@@ -1,0 +1,21 @@
+[package]
+name = "agency-proxy-cli"
+description = "Command-line client for a running agency-proxy daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "agency-proxy-cli"
+path = "src/main.rs"
+
+[dependencies]
+agency-proxy-client.workspace = true
+agency-proxy-protocol.workspace = true
+clap.workspace = true
+futures.workspace = true
+nagoya.workspace = true
+serde_json.workspace = true
