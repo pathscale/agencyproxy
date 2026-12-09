@@ -16,6 +16,7 @@ path = "src/main.rs"
 agency-proxy-client.workspace = true
 agency-proxy-protocol.workspace = true
 clap = { workspace = true, features = ["env"] }
+clap_complete = "4"
 futures.workspace = true
 nagoya.workspace = true
 serde_json.workspace = true

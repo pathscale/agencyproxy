@@ -167,3 +167,45 @@ without attaching. `attach` accepts `--after <sequence>` (default 0) and
 `--json`, and streams with the same output rules as `run`. `inject` reads the
 message from stdin when it is omitted or `-`, and sends it with a unique
 idempotency key.
+
+### Interactive `connect`
+
+`connect <run-id>` attaches to a run like `attach`, but also reads stdin so you
+can steer it live. Text chunks go to stdout; tool, state and approval notices go
+to stderr. `--after <sequence>` (default 0) replays only later events.
+
+- Any non-empty line is sent as `InjectMessage` to the live run.
+- While an approval is pending, `y`/`allow` allows once, `a`/`similar` allows
+  similar requests, and `n`/`deny` denies.
+- `/cancel` cancels the run on the daemon.
+- Ctrl+C or EOF on stdin detaches without cancelling the daemon run, prints a
+  short note to stderr, and exits 0.
+- Exits 0 when the run finishes and non-zero when it fails.
+
+```sh
+agency-proxy-cli connect "$id"
+agency-proxy-cli connect "$id" --after 42
+```
+
+### `@path` file inlining
+
+The `run` prompt, the `run --system` prompt and the `inject` message accept
+`@path` to read a UTF-8 file as the text. A leading `@@` is an escape: it is
+stripped to one `@` and the rest is used literally.
+
+```sh
+agency-proxy-cli run "@prompt.md" --system "@system.md"
+agency-proxy-cli inject "$id" "@followup.txt"
+agency-proxy-cli run "@@mention is literal"     # sends "@mention is literal"
+```
+
+### Shell completions
+
+`completions <shell>` writes completions for `agency-proxy-cli` to stdout. Shells:
+`bash`, `zsh`, `fish`, `powershell`, `elvish`.
+
+```sh
+agency-proxy-cli completions zsh > ~/.zfunc/_agency-proxy-cli
+agency-proxy-cli completions bash > /etc/bash_completion.d/agency-proxy-cli
+agency-proxy-cli completions fish > ~/.config/fish/completions/agency-proxy-cli.fish
+```

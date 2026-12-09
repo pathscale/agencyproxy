@@ -5,14 +5,24 @@ use agency_proxy_client::{
     broadcast::{self, RecvError},
 };
 use agency_proxy_protocol::{
-    ClientMessage, ProviderStatus, RunEvent, RunId, RunRequest, ServerFrame, ServerResponse,
+    ApprovalDecision, ClientMessage, ProviderStatus, RunEvent, RunId, RunRequest, ServerFrame,
+    ServerResponse,
 };
-use clap::{Parser, Subcommand};
-use nagoya::reactor::Reactor;
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::Shell;
+use futures::{
+    FutureExt, StreamExt,
+    channel::{mpsc, oneshot},
+};
+use nagoya::{
+    reactor::{Reactor, block_on_with},
+    signal::{Signal, SignalKind},
+};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
     path::PathBuf,
+    pin::pin,
     process::ExitCode,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -74,10 +84,19 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Attach interactively: stream events, answer approvals and steer from stdin.
+    Connect {
+        run_id: String,
+        /// Replay events after this sequence number.
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+    },
+    /// Print shell completions for agency-proxy-cli to stdout.
+    Completions { shell: Shell },
     /// Inject a message into an interactive run.
     Inject {
         run_id: String,
-        /// Message text; read from stdin when omitted or "-".
+        /// Message text (@path reads a file, @@ escapes a literal @); read from stdin when omitted or "-".
         message: Option<String>,
     },
     /// Cancel a run.
@@ -96,6 +115,7 @@ struct RunArgs {
     permission: String,
     #[arg(long)]
     effort: Option<String>,
+    /// System prompt (@path reads a file, @@ escapes a literal @).
     #[arg(long)]
     system: Option<String>,
     /// Working directory (defaults to the current one).
@@ -117,7 +137,7 @@ struct RunArgs {
     /// Emit every run event as NDJSON.
     #[arg(long)]
     json: bool,
-    /// Prompt text; read from stdin when omitted or "-".
+    /// Prompt text (@path reads a file, @@ escapes a literal @); read from stdin when omitted or "-".
     prompt: Option<String>,
 }
 
@@ -190,9 +210,23 @@ fn unique_id() -> String {
     format!("cli-{nanos:x}-{}", std::process::id())
 }
 
+/// Expand a text argument: `@@x` is the literal `@x`, `@path` is the contents
+/// of that UTF-8 file, anything else is returned unchanged.
+fn resolve_text_arg(raw: &str) -> Result<String, String> {
+    if let Some(rest) = raw.strip_prefix("@@") {
+        return Ok(format!("@{rest}"));
+    }
+    match raw.strip_prefix('@').filter(|path| !path.is_empty()) {
+        Some(path) => {
+            std::fs::read_to_string(path).map_err(|error| format!("could not read {path}: {error}"))
+        }
+        None => Ok(raw.to_owned()),
+    }
+}
+
 fn read_text(arg: Option<String>, what: &str) -> Result<String, String> {
     match arg.as_deref() {
-        Some(text) if text != "-" => Ok(text.to_owned()),
+        Some(text) if text != "-" => resolve_text_arg(text),
         _ => {
             let mut text = String::new();
             std::io::stdin()
@@ -205,6 +239,7 @@ fn read_text(arg: Option<String>, what: &str) -> Result<String, String> {
 
 async fn run(client: &Client, args: RunArgs) -> Result<ExitCode, String> {
     let prompt = read_text(args.prompt, "prompt")?;
+    let system = args.system.as_deref().map(resolve_text_arg).transpose()?;
     let cwd = match args.cwd {
         Some(dir) => dir,
         None => std::env::current_dir().map_err(|error| error.to_string())?,
@@ -221,7 +256,7 @@ async fn run(client: &Client, args: RunArgs) -> Result<ExitCode, String> {
         model: args.model,
         prompt,
         is_command: false,
-        system: args.system,
+        system,
         permission: args.permission,
         effort: args.effort,
         extra_thinking: None,
@@ -319,6 +354,223 @@ async fn stream_run(
             _ => {}
         }
     }
+}
+
+/// Parse an operator's answer to a pending approval prompt.
+fn parse_decision(line: &str) -> Option<ApprovalDecision> {
+    match line.to_ascii_lowercase().as_str() {
+        "y" | "yes" | "allow" => Some(ApprovalDecision::AllowOnce),
+        "a" | "similar" => Some(ApprovalDecision::AllowSimilar),
+        "n" | "no" | "deny" => Some(ApprovalDecision::Deny),
+        _ => None,
+    }
+}
+
+/// Read stdin lines on a plain thread and forward them over an async channel.
+///
+/// Dropping the sender on EOF or a read error is how the receiver learns stdin
+/// ended. The thread is detached: it may stay blocked in `read_line` until the
+/// process exits, which is fine because `connect` returns and the process ends.
+fn spawn_stdin_lines() -> mpsc::UnboundedReceiver<String> {
+    let (sender, receiver) = mpsc::unbounded();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match std::io::stdin().read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    let text = line.trim().to_owned();
+                    if sender.unbounded_send(text).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    receiver
+}
+
+/// Interactively attach to a run: stream its events while forwarding stdin.
+///
+/// Detaching (Ctrl+C or stdin EOF) never cancels the run on the daemon.
+async fn connect(
+    client: &Client,
+    run_id: RunId,
+    after_sequence: u64,
+    mut interrupted: oneshot::Receiver<()>,
+) -> Result<ExitCode, String> {
+    let mut events = client.subscribe();
+    request(
+        client,
+        ClientMessage::AttachRun {
+            run_id: run_id.clone(),
+            after_sequence,
+        },
+    )
+    .await?;
+    let mut lines = spawn_stdin_lines();
+    let mut stdout = std::io::stdout();
+    let mut pending_approval: Option<String> = None;
+    eprintln!(
+        "connected to {}; type to steer, /cancel to cancel, Ctrl+C to detach",
+        run_id.0
+    );
+    loop {
+        let step = {
+            let mut next_event = pin!(events.recv().fuse());
+            let mut next_line = pin!(lines.next().fuse());
+            futures::select_biased! {
+                _ = interrupted => Step::Detach,
+                line = next_line => match line {
+                    Some(line) => Step::Line(line),
+                    None => Step::Detach,
+                },
+                event = next_event => Step::Frame(event),
+            }
+        };
+        match step {
+            Step::Detach => {
+                let _ = client
+                    .request(ClientMessage::DetachRun {
+                        run_id: run_id.clone(),
+                    })
+                    .await;
+                eprintln!(
+                    "detached from {}; the run keeps going on the daemon",
+                    run_id.0
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            Step::Line(line) => {
+                if line.is_empty() {
+                    continue;
+                }
+                if line == "/cancel" {
+                    request(
+                        client,
+                        ClientMessage::CancelRun {
+                            idempotency_key: format!("cancel-{}", run_id.0),
+                            run_id: run_id.clone(),
+                        },
+                    )
+                    .await?;
+                    eprintln!("[cancel requested]");
+                } else if let Some(approval_id) = pending_approval.clone() {
+                    match parse_decision(&line) {
+                        Some(decision) => {
+                            request(
+                                client,
+                                ClientMessage::DecideApproval {
+                                    run_id: run_id.clone(),
+                                    approval_id,
+                                    decision,
+                                    idempotency_key: format!("approve-{}", unique_id()),
+                                },
+                            )
+                            .await?;
+                            pending_approval = None;
+                        }
+                        None => eprintln!(
+                            "[approval pending: answer y/allow, a/similar or n/deny, or /cancel]"
+                        ),
+                    }
+                } else {
+                    request(
+                        client,
+                        ClientMessage::InjectMessage {
+                            idempotency_key: format!("inject-{}", unique_id()),
+                            run_id: run_id.clone(),
+                            body: line,
+                        },
+                    )
+                    .await?;
+                }
+            }
+            Step::Frame(Err(RecvError::Lagged(missed))) => {
+                eprintln!("warning: missed {missed} event(s)");
+            }
+            Step::Frame(Err(RecvError::Closed)) => {
+                return Err("connection closed before the run ended".into());
+            }
+            Step::Frame(Ok(frame)) => {
+                let ServerFrame::Event {
+                    run_id: event_run,
+                    event,
+                    ..
+                } = frame
+                else {
+                    continue;
+                };
+                if event_run != run_id {
+                    continue;
+                }
+                match event {
+                    RunEvent::Text(chunk) => {
+                        let _ = stdout.write_all(chunk.as_bytes());
+                        let _ = stdout.flush();
+                    }
+                    RunEvent::ToolCall { name, .. } => eprintln!("[tool] {name}"),
+                    RunEvent::ToolResult { ok, .. } => {
+                        eprintln!(
+                            "[tool result] ok={}",
+                            ok.map_or("?".into(), |ok| ok.to_string())
+                        );
+                    }
+                    RunEvent::StateChanged(state) => eprintln!("[state] {state:?}"),
+                    RunEvent::ApprovalRequested {
+                        approval_id,
+                        title,
+                        detail,
+                    } => {
+                        eprintln!("[approval requested] {title}\n{detail}");
+                        eprintln!(
+                            "allow once (y/allow), allow similar (a/similar), deny (n/deny)?"
+                        );
+                        pending_approval = Some(approval_id);
+                    }
+                    RunEvent::Error(message) => eprintln!("error: {message}"),
+                    RunEvent::Finished(_) => {
+                        let _ = writeln!(stdout);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    RunEvent::Failed(message) => {
+                        eprintln!("run failed: {message}");
+                        return Ok(ExitCode::FAILURE);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+enum Step {
+    Detach,
+    Line(String),
+    Frame(Result<ServerFrame, RecvError>),
+}
+
+/// Register SIGINT before any other thread exists (required on Linux, where a
+/// nagoya `Signal` is a `signalfd` and only sees a signal blocked on every
+/// thread) and forward the first delivery through a oneshot.
+fn interrupt_notifier() -> std::io::Result<oneshot::Receiver<()>> {
+    let reactor = Reactor::local()?;
+    let mut interrupt = Signal::new(SignalKind::interrupt(), &reactor.handle())?;
+    let (notify, interrupted) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("agency-proxy-cli-signals".into())
+        .spawn(move || {
+            block_on_with(&reactor, async move {
+                let _ = interrupt.recv().await;
+                let _ = notify.send(());
+                // Keep the waiter alive so a second Ctrl+C is not the default kill
+                // while the detach request is in flight.
+                std::future::pending::<()>().await;
+                drop(interrupt);
+            });
+        })?;
+    Ok(interrupted)
 }
 
 fn current_utc_ymd() -> (i64, i64, i64) {
@@ -561,6 +813,9 @@ async fn execute(client: &Client, command: Command) -> Result<ExitCode, String> 
             let events = client.subscribe();
             return stream_run(client, events, RunId(run_id), after, json).await;
         }
+        Command::Connect { .. } | Command::Completions { .. } => {
+            unreachable!("handled in main before dispatch")
+        }
         Command::Inject { run_id, message } => {
             let body = read_text(message, "message")?;
             request(
@@ -589,12 +844,34 @@ async fn execute(client: &Client, command: Command) -> Result<ExitCode, String> 
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    if let Command::Completions { shell } = args.command {
+        let mut command = Args::command();
+        clap_complete::generate(
+            shell,
+            &mut command,
+            "agency-proxy-cli",
+            &mut std::io::stdout(),
+        );
+        return ExitCode::SUCCESS;
+    }
     let socket = match args.socket.map_or_else(default_socket, Ok) {
         Ok(socket) => socket,
         Err(error) => {
             eprintln!("agency-proxy-cli: {error}");
             return ExitCode::FAILURE;
         }
+    };
+    // Before the reactor starts a thread: see `interrupt_notifier`.
+    let interrupted = if matches!(args.command, Command::Connect { .. }) {
+        match interrupt_notifier() {
+            Ok(interrupted) => Some(interrupted),
+            Err(error) => {
+                eprintln!("agency-proxy-cli: could not register SIGINT: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
     };
     let reactor = match Reactor::start() {
         Ok(reactor) => reactor,
@@ -608,7 +885,12 @@ fn main() -> ExitCode {
         let client = Client::connect(&socket, &handle)
             .await
             .map_err(|error| format!("could not connect to {}: {error}", socket.display()))?;
-        execute(&client, args.command).await
+        match (args.command, interrupted) {
+            (Command::Connect { run_id, after }, Some(interrupted)) => {
+                connect(&client, RunId(run_id), after, interrupted).await
+            }
+            (command, _) => execute(&client, command).await,
+        }
     });
     match result {
         Ok(code) => code,
