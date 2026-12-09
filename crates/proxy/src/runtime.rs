@@ -201,12 +201,12 @@ impl RuntimeRegistry {
                 unreachable!("PROVIDER_IDS lists only known providers");
             };
             if provider_id == "claude-api" {
-                return agency_proxy_protocol::ProviderAccountUsage {
+                return claude_api_account_usage(
                     provider,
-                    supported: false,
-                    usage: None,
-                    error: Some("API credit balance is not exposed by the Claude CLI".into()),
-                };
+                    self.provider_environment.get("claude-api"),
+                    reactor,
+                )
+                .await;
             }
             if agent == Agent::Gemini {
                 let live = agent.account_usage(reactor).await;
@@ -892,6 +892,7 @@ fn effective_environment(
                 });
                 environment.insert("ANTHROPIC_API_KEY".into(), key.clone());
             }
+            environment.remove(ADMIN_KEY_VARIABLE);
             (!environment.is_empty()).then_some(environment)
         }
         other => all.get(other).cloned(),
@@ -908,7 +909,7 @@ fn apply_claude_billing(request: Request, provider: &str) -> Request {
     let inherited = Agent::Claude
         .essential_env()
         .into_iter()
-        .filter(|name| !CLAUDE_CREDENTIAL_VARIABLES.contains(name))
+        .filter(|name| !CLAUDE_CREDENTIAL_VARIABLES.contains(name) && *name != ADMIN_KEY_VARIABLE)
         .map(String::from)
         .collect();
     request.env_policy(EnvPolicy::Only(inherited))
@@ -1009,6 +1010,9 @@ fn build_request(
             merged.remove(*name);
         }
     }
+    if matches!(spec.provider.as_str(), "claude" | "claude-api") {
+        merged.remove(ADMIN_KEY_VARIABLE);
+    }
     if spec.provider == "claude-api" && !merged.contains_key("ANTHROPIC_API_KEY") {
         return Err(RuntimeError::Start(
             "claude-api requires ANTHROPIC_API_KEY in providerEnvironment[\"claude-api\"]".into(),
@@ -1078,6 +1082,214 @@ fn gemini_agy_core_usage() -> Option<serde_json::Value> {
         "plan": active_plan,
         "accounts": entries,
     }))
+}
+
+/// Admin-only credential for organization cost reports. It must never reach a
+/// child `claude` run, so it is stripped wherever a child environment is built.
+const ADMIN_KEY_VARIABLE: &str = "ANTHROPIC_ADMIN_API_KEY";
+
+const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+
+fn provider_usage(
+    provider: String,
+    supported: bool,
+    usage: Option<serde_json::Value>,
+    error: Option<String>,
+) -> agency_proxy_protocol::ProviderAccountUsage {
+    agency_proxy_protocol::ProviderAccountUsage {
+        provider,
+        supported,
+        usage,
+        error,
+    }
+}
+
+/// Organization cost report for `claude-api`, via Anthropic's Admin API.
+async fn claude_api_account_usage(
+    provider: String,
+    environment: Option<&BTreeMap<String, String>>,
+    reactor: &Handle,
+) -> agency_proxy_protocol::ProviderAccountUsage {
+    use futures::io::AsyncWriteExt;
+
+    let lookup = |name: &str| {
+        environment
+            .and_then(|values| values.get(name))
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+    };
+    let Some(key) = lookup(ADMIN_KEY_VARIABLE) else {
+        return provider_usage(
+            provider,
+            false,
+            None,
+            Some(
+                "Configure ANTHROPIC_ADMIN_API_KEY in providerEnvironment.claude-api for \
+                 organization cost/usage reports"
+                    .into(),
+            ),
+        );
+    };
+    let base = lookup("ANTHROPIC_BASE_URL")
+        .unwrap_or(ANTHROPIC_DEFAULT_BASE_URL)
+        .trim_end_matches('/');
+    let starting_at = rfc3339_utc(unix_now().saturating_sub(30 * 86_400));
+    let url = format!(
+        "{base}/v1/organizations/cost_report?starting_at={starting_at}&bucket_width=1d&limit=31"
+    );
+    let failure = |message: String| provider_usage(provider.clone(), true, None, Some(message));
+    // curl reads its config from stdin so the key never appears in argv.
+    let config = match (curl_quote(&url), curl_quote(&format!("x-api-key: {key}"))) {
+        (Some(url), Some(key_header)) => format!(
+            "url = {url}\nheader = \"anthropic-version: 2023-06-01\"\nheader = {key_header}\n"
+        ),
+        _ => {
+            return failure(
+                "the Anthropic admin key or base URL contains a control character".into(),
+            );
+        }
+    };
+    let mut command = nagoya::process::Command::new("curl");
+    command
+        .args([
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "10",
+            "--config",
+            "-",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match command.spawn(reactor) {
+        Ok(child) => child,
+        Err(error) => return failure(format!("could not run curl: {error}")),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(error) = stdin.write_all(config.as_bytes()).await {
+            return failure(format!("could not pass the request to curl: {error}"));
+        }
+        let _ = stdin.close().await;
+    }
+    let output = match child.wait_with_output().await {
+        Ok(output) => output,
+        Err(error) => return failure(format!("curl failed: {error}")),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return failure(format!("curl failed: {}", stderr.trim()));
+    }
+    match parse_cost_report(&output.stdout, &starting_at) {
+        Ok(usage) => provider_usage(provider, true, Some(usage), None),
+        Err(message) => failure(message),
+    }
+}
+
+/// Summarise an Anthropic `cost_report` body. Amounts are decimal strings in
+/// the currency's lowest unit (cents for USD); only USD results are summed.
+fn parse_cost_report(body: &[u8], starting_at: &str) -> Result<serde_json::Value, String> {
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|error| format!("the Anthropic cost report was not JSON: {error}"))?;
+    if value.get("type").and_then(|kind| kind.as_str()) == Some("error") {
+        let message = value
+            .pointer("/error/message")
+            .and_then(|message| message.as_str())
+            .unwrap_or("the Anthropic Admin API returned an error");
+        return Err(message.to_string());
+    }
+    let data = value
+        .get("data")
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+    let mut total_cents = 0.0_f64;
+    let mut raw_amounts = Vec::new();
+    let mut other_currencies = false;
+    for result in data
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|bucket| bucket.get("results").and_then(|results| results.as_array()))
+        .flatten()
+    {
+        let Some(amount) = result.get("amount") else {
+            continue;
+        };
+        raw_amounts.push(amount.clone());
+        let parsed = match amount {
+            serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
+            serde_json::Value::Number(number) => number.as_f64(),
+            _ => None,
+        };
+        let currency = result
+            .get("currency")
+            .and_then(|currency| currency.as_str())
+            .unwrap_or("USD");
+        match parsed {
+            Some(parsed) if currency.eq_ignore_ascii_case("USD") => total_cents += parsed,
+            _ => other_currencies = true,
+        }
+    }
+    let mut usage = serde_json::json!({
+        "startingAt": starting_at,
+        "totalCostUsd30d": total_cents / 100.0,
+        "totalAmountRaw": raw_amounts,
+        "data": data,
+    });
+    if other_currencies && let Some(object) = usage.as_object_mut() {
+        object.insert("nonUsdOrUnparsedAmountsExcluded".into(), true.into());
+    }
+    Ok(usage)
+}
+
+/// A curl config-file quoted string, or `None` if the value holds a control
+/// character that could break out of the line.
+fn curl_quote(value: &str) -> Option<String> {
+    if value.chars().any(char::is_control) {
+        return None;
+    }
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for character in value.chars() {
+        if matches!(character, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(character);
+    }
+    quoted.push('"');
+    Some(quoted)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` for a Unix timestamp (civil-from-days algorithm).
+fn rfc3339_utc(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    let rest = seconds % 86_400;
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
 }
 
 #[cfg(test)]

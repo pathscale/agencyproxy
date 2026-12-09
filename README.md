@@ -47,7 +47,8 @@ HTTPS-hosted frontend needs `wss://`. Browser clients authenticate with the
 WebSocket subprotocol `agency-proxy.<authenticationKey>`.
 
 For a credential-bearing config, send its JSON over stdin instead of saving it
-in a file:
+in a file (see [Using with agent-secrets-cli](#using-with-agent-secrets-cli)
+for a ready-made renderer):
 
 ```sh
 your-secret-provider render-config | agency-proxy --config -
@@ -76,7 +77,12 @@ probes, runs, and session interruption without returning them over IPC:
 `{ id, label, billing }` where `billing` is `subscription` or `api`, so a client
 can show which models run on which billing. `claude-api` reports `logged_out`
 with a login hint until a key is configured. `ReadAccountUsage` for `claude-api`
-is unsupported because the Claude CLI does not expose the API credit balance.
+is unsupported unless `providerEnvironment["claude-api"]` also carries an optional
+`ANTHROPIC_ADMIN_API_KEY`. With it, the daemon queries Anthropic's Admin API
+`cost_report` for the last 30 days (daily buckets) and returns `startingAt`,
+`totalCostUsd30d`, `totalAmountRaw` and the raw `data` buckets. The key is passed to
+`curl` over stdin (never argv) and is never given to a child `claude` run;
+`ANTHROPIC_BASE_URL` is honoured if set.
 
 `providerEnvironment.claude.ANTHROPIC_API_KEY` is deprecated. It is still
 accepted as a fallback key for `claude-api` only (the daemon logs a one-time
@@ -86,20 +92,40 @@ note) and is never applied to the subscription `claude` provider.
 socket. The secret provider command above is a placeholder; use the approved
 provider for the environment. Do not put config values in command arguments.
 
+## Using with agent-secrets-cli
+
+[`agent-secrets-cli`](https://github.com/pathscale/agent-secrets-cli)
+(`cargo install agent-secrets-cli`) pairs with `agency-proxy` so provider API
+keys reach the daemon over stdin and are never written to disk. Its
+`render-agency-proxy-config` command looks up each secret and prints a complete
+`agency-proxy` JSON config, including `providerEnvironment`, on stdout. Pipe it
+into `agency-proxy --config -`:
+
+```sh
+agent-secrets-cli render-agency-proxy-config \
+  --config prd \
+  --socket /path/to/runtime.sock \
+  --env claude-api:agent-accounts/ANTHROPIC_API_KEY \
+  --env claude-api:agent-accounts/ANTHROPIC_ADMIN_API_KEY \
+  | agency-proxy --config -
+```
+
+Each `--env <provider>:<secret-path>` maps a secret to the provider whose
+environment receives it (here `ANTHROPIC_API_KEY` for `claude-api`, plus the
+optional `ANTHROPIC_ADMIN_API_KEY` for cost reports). The key
+exists only in the pipe and in the daemon's memory; it is not placed in command
+arguments, shell history, or a config file.
+
 ## Publishing
 
-The three crates share the workspace version in the root `Cargo.toml`; bump it
+The four crates share the workspace version in the root `Cargo.toml`; bump it
 before publishing changed crate behavior. Run formatting, Clippy, tests, and
 `cargo package --workspace` locally on the reviewed source. After rebase merge,
 explicitly dispatch **Publish** from `master` to publish missing workspace
 crates in dependency order. Publication does not run a separate remote CI gate.
 All workflows are manual; merging to `master` starts nothing.
 The repository must provide an Actions secret named
-`CARGO_REGISTRY_TOKEN` with permission to publish all three crates.
-
-## Build status
-
-Temporarily broken for outside builds: this depends on private crates (`ekojit`, `ps-codegen`, and the crates.vip registry) that will be open sourced later. Until then it only builds inside the PathScale workspace with those checkouts next to it.
+`CARGO_REGISTRY_TOKEN` with permission to publish all four crates.
 
 ## CLI client
 
@@ -120,3 +146,21 @@ agency-proxy-cli cancel <run-id>
 
 `run` streams text to stdout (or NDJSON events with `--json`), prints errors to
 stderr, and exits non-zero if the run fails.
+
+Live steering: start an interactive run detached, then attach to its events and
+inject follow-up messages from other processes.
+
+```sh
+id=$(agency-proxy-cli run --provider claude-api --interactive --detach "Refactor the parser")
+agency-proxy-cli run --interactive --detach --json "Refactor the parser"   # {"runId":"..."}
+agency-proxy-cli attach "$id"                      # stream events from the start
+agency-proxy-cli attach "$id" --after 42 --json    # replay only events after sequence 42
+agency-proxy-cli inject "$id" "Also update the tests"
+echo "Stop and summarize" | agency-proxy-cli inject "$id"
+```
+
+`--detach` prints the run id (or `{"runId":"..."}` with `--json`) and exits 0
+without attaching. `attach` accepts `--after <sequence>` (default 0) and
+`--json`, and streams with the same output rules as `run`. `inject` reads the
+message from stdin when it is omitted or `-`, and sends it with a unique
+idempotency key.

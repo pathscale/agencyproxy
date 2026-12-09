@@ -1,6 +1,9 @@
 //! Thin command-line client for a running `agency-proxy` daemon.
 
-use agency_proxy_client::{Client, broadcast::RecvError};
+use agency_proxy_client::{
+    Client,
+    broadcast::{self, RecvError},
+};
 use agency_proxy_protocol::{
     ClientMessage, ProviderStatus, RunEvent, RunId, RunRequest, ServerFrame, ServerResponse,
 };
@@ -46,6 +49,22 @@ enum Command {
     },
     /// Start a run and stream its output.
     Run(Box<RunArgs>),
+    /// Attach to an existing run and stream its events.
+    Attach {
+        run_id: String,
+        /// Replay events after this sequence number.
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+        /// Emit every run event as NDJSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inject a message into an interactive run.
+    Inject {
+        run_id: String,
+        /// Message text; read from stdin when omitted or "-".
+        message: Option<String>,
+    },
     /// Cancel a run.
     Cancel { run_id: String },
 }
@@ -74,6 +93,12 @@ struct RunArgs {
     resume: Option<String>,
     #[arg(long)]
     run_id: Option<String>,
+    /// Keep the run open for live steering with `inject`.
+    #[arg(long)]
+    interactive: bool,
+    /// Start the run, print its run id and exit without attaching.
+    #[arg(long)]
+    detach: bool,
     /// Emit every run event as NDJSON.
     #[arg(long)]
     json: bool,
@@ -150,27 +175,31 @@ fn unique_id() -> String {
     format!("cli-{nanos:x}-{}", std::process::id())
 }
 
-fn read_prompt(prompt: Option<String>) -> Result<String, String> {
-    match prompt.as_deref() {
+fn read_text(arg: Option<String>, what: &str) -> Result<String, String> {
+    match arg.as_deref() {
         Some(text) if text != "-" => Ok(text.to_owned()),
         _ => {
             let mut text = String::new();
             std::io::stdin()
                 .read_to_string(&mut text)
-                .map_err(|error| format!("could not read prompt from stdin: {error}"))?;
+                .map_err(|error| format!("could not read {what} from stdin: {error}"))?;
             Ok(text)
         }
     }
 }
 
 async fn run(client: &Client, args: RunArgs) -> Result<ExitCode, String> {
-    let prompt = read_prompt(args.prompt)?;
+    let prompt = read_text(args.prompt, "prompt")?;
     let cwd = match args.cwd {
         Some(dir) => dir,
         None => std::env::current_dir().map_err(|error| error.to_string())?,
     };
     let mut roots = vec![cwd.to_string_lossy().into_owned()];
-    roots.extend(args.add_dir.iter().map(|d| d.to_string_lossy().into_owned()));
+    roots.extend(
+        args.add_dir
+            .iter()
+            .map(|d| d.to_string_lossy().into_owned()),
+    );
     let run_id = RunId(args.run_id.unwrap_or_else(unique_id));
     let request_body = RunRequest {
         provider: args.provider,
@@ -182,7 +211,7 @@ async fn run(client: &Client, args: RunArgs) -> Result<ExitCode, String> {
         effort: args.effort,
         extra_thinking: None,
         approvals: false,
-        interactive: false,
+        interactive: args.interactive,
         workspace_roots: roots,
         resume_session_id: args.resume,
         binary: None,
@@ -190,7 +219,7 @@ async fn run(client: &Client, args: RunArgs) -> Result<ExitCode, String> {
         unchecked_args: Vec::new(),
         metadata: BTreeMap::new(),
     };
-    let mut events = client.subscribe();
+    let events = client.subscribe();
     request(
         client,
         ClientMessage::StartRun {
@@ -200,11 +229,33 @@ async fn run(client: &Client, args: RunArgs) -> Result<ExitCode, String> {
         },
     )
     .await?;
+    if args.detach {
+        if args.json {
+            println!("{}", serde_json::json!({ "runId": run_id.0 }));
+        } else {
+            println!("{}", run_id.0);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    stream_run(client, events, run_id, 0, args.json).await
+}
+
+/// Attach to a run and print its events until it finishes or fails.
+///
+/// `events` must have been subscribed before the run was started or attached so
+/// no frame is lost between the attach acknowledgement and the first receive.
+async fn stream_run(
+    client: &Client,
+    mut events: broadcast::Receiver<ServerFrame>,
+    run_id: RunId,
+    after_sequence: u64,
+    json: bool,
+) -> Result<ExitCode, String> {
     request(
         client,
         ClientMessage::AttachRun {
             run_id: run_id.clone(),
-            after_sequence: 0,
+            after_sequence,
         },
     )
     .await?;
@@ -229,19 +280,19 @@ async fn run(client: &Client, args: RunArgs) -> Result<ExitCode, String> {
         if event_run != run_id {
             continue;
         }
-        if args.json {
+        if json {
             let line = serde_json::to_string(&event).map_err(|error| error.to_string())?;
             let _ = writeln!(stdout, "{line}");
             let _ = stdout.flush();
         }
         match event {
-            RunEvent::Text(chunk) if !args.json => {
+            RunEvent::Text(chunk) if !json => {
                 let _ = stdout.write_all(chunk.as_bytes());
                 let _ = stdout.flush();
             }
-            RunEvent::Error(message) if !args.json => eprintln!("error: {message}"),
+            RunEvent::Error(message) if !json => eprintln!("error: {message}"),
             RunEvent::Finished(_) => {
-                if !args.json {
+                if !json {
                     let _ = writeln!(stdout);
                 }
                 return Ok(ExitCode::SUCCESS);
@@ -308,6 +359,26 @@ async fn execute(client: &Client, command: Command) -> Result<ExitCode, String> 
             }
         }
         Command::Run(args) => return run(client, *args).await,
+        Command::Attach {
+            run_id,
+            after,
+            json,
+        } => {
+            let events = client.subscribe();
+            return stream_run(client, events, RunId(run_id), after, json).await;
+        }
+        Command::Inject { run_id, message } => {
+            let body = read_text(message, "message")?;
+            request(
+                client,
+                ClientMessage::InjectMessage {
+                    idempotency_key: format!("inject-{}", unique_id()),
+                    run_id: RunId(run_id),
+                    body,
+                },
+            )
+            .await?;
+        }
         Command::Cancel { run_id } => {
             request(
                 client,

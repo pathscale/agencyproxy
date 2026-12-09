@@ -43,7 +43,7 @@ jobs:
           cargo generate-lockfile
           version=$(cargo pkgid -p agency-proxy-protocol | sed -nE 's/.*[@#]([0-9][^@#]*)$/\1/p')
           [ -n "$version" ] || { echo "could not read workspace version from cargo pkgid" >&2; exit 1; }
-          for crate in agency-proxy-protocol agency-proxy-client agency-proxy; do
+          for crate in agency-proxy-protocol agency-proxy-client agency-proxy agency-proxy-cli; do
             status=$(curl --silent --show-error --location --max-redirs 3 \
               --user-agent 'agencyproxy-publish (https://github.com/pathscale/agencyproxy)' \
               --connect-timeout 10 --max-time 30 \

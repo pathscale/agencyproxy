@@ -187,6 +187,7 @@ fn allowed_environment_variables(provider: &str) -> Option<&'static [&'static st
         // Same binary, billed to Anthropic API credits.
         "claude-api" => Some(&[
             "ANTHROPIC_API_KEY",
+            "ANTHROPIC_ADMIN_API_KEY",
             "ANTHROPIC_BASE_URL",
             "CLAUDE_CONFIG_DIR",
         ]),

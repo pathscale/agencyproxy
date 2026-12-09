@@ -9,8 +9,8 @@ homepage.workspace = true
 repository.workspace = true
 
 [dependencies]
-agent-abstraction = "^0.6.1"
-agy-core = { path = "../../../agy-swap-rs/crates/agy-core" }
+agent-abstraction = "^0.6.3"
+agy-core = "^0.2.2"
 agency-proxy-protocol.workspace = true
 async-trait.workspace = true
 clap.workspace = true
