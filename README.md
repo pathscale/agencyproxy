@@ -137,8 +137,9 @@ socket.
 ```sh
 agency-proxy-cli providers            # installed, auth state, models with billing
 agency-proxy-cli usage --json
-agency-proxy-cli monthly-spend        # current UTC month spend (terminal summary)
-agency-proxy-cli monthly-spend --json # current UTC month spend as JSON
+agency-proxy-cli spend                # current UTC month spend (terminal summary)
+agency-proxy-cli spend --json         # current UTC month spend as JSON
+agency-proxy-cli spend --from 2026-12-01 --to 2026-12-09
 agency-proxy-cli runs
 echo "Summarize this repo" | agency-proxy-cli run --provider claude-api
 agency-proxy-cli run --provider claude "Explain src/main.rs" --permission read_only

@@ -42,14 +42,17 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Show monthly API spend (defaults to the current UTC month).
-    MonthlySpend {
+    /// Show API spend over a date range (defaults to the current UTC month).
+    Spend {
         /// Provider id (defaults to claude-api).
         #[arg(long, default_value = "claude-api")]
         provider: String,
-        /// Target month in YYYY-MM format (defaults to current UTC month).
+        /// Start date/time (YYYY-MM-DD or RFC3339 UTC; defaults to 1st of current UTC month).
         #[arg(long)]
-        month: Option<String>,
+        from: Option<String>,
+        /// End date/time inclusive (YYYY-MM-DD or RFC3339 UTC; defaults to today UTC).
+        #[arg(long)]
+        to: Option<String>,
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -318,7 +321,7 @@ async fn stream_run(
     }
 }
 
-fn current_utc_month() -> String {
+fn current_utc_ymd() -> (i64, i64, i64) {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -329,43 +332,79 @@ fn current_utc_month() -> String {
     let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
-    format!("{year:04}-{month:02}")
+    (year, month, day)
 }
 
-fn validate_month(month: &str) -> Result<(), String> {
-    let bytes = month.as_bytes();
-    let valid_shape = bytes.len() == 7
+fn normalize_date_bound(
+    flag: &str,
+    value: &str,
+    end_of_day: bool,
+) -> Result<(String, String), String> {
+    let bytes = value.as_bytes();
+    let is_ymd = bytes.len() == 10
         && bytes[4] == b'-'
+        && bytes[7] == b'-'
         && bytes[0..4].iter().all(u8::is_ascii_digit)
-        && bytes[5..7].iter().all(u8::is_ascii_digit);
-    let valid_month = month
-        .get(5..7)
-        .and_then(|m| m.parse::<u8>().ok())
-        .is_some_and(|m| (1..=12).contains(&m));
-    if valid_shape && valid_month {
-        Ok(())
-    } else {
-        Err(format!(
-            "invalid --month '{month}': expected YYYY-MM (for example 2026-12)"
-        ))
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit);
+    if is_ymd {
+        let month = value[5..7].parse::<u8>().unwrap_or(0);
+        let day = value[8..10].parse::<u8>().unwrap_or(0);
+        if (1..=12).contains(&month) && (1..=31).contains(&day) {
+            let rfc = if end_of_day {
+                format!("{value}T23:59:59Z")
+            } else {
+                format!("{value}T00:00:00Z")
+            };
+            return Ok((value.to_owned(), rfc));
+        }
     }
+    let is_rfc3339 = bytes.len() >= 20
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit);
+    if is_rfc3339 {
+        return Ok((value.to_owned(), value.to_owned()));
+    }
+    Err(format!(
+        "invalid {flag} '{value}': expected YYYY-MM-DD or RFC3339 UTC timestamp"
+    ))
 }
 
-async fn monthly_spend(
+async fn spend(
     client: &Client,
     provider_id: &str,
-    month_arg: Option<&str>,
+    from_arg: Option<&str>,
+    to_arg: Option<&str>,
     json: bool,
 ) -> Result<ExitCode, String> {
-    let month = match month_arg {
-        Some(value) => {
-            validate_month(value)?;
-            value.to_owned()
+    let (year, month, day) = current_utc_ymd();
+    let (from_label, from_rfc) = match from_arg {
+        Some(value) => normalize_date_bound("--from", value, false)?,
+        None => {
+            let ymd = format!("{year:04}-{month:02}-01");
+            (ymd.clone(), format!("{ymd}T00:00:00Z"))
         }
-        None => current_utc_month(),
     };
+    let (to_label, to_rfc) = match to_arg {
+        Some(value) => normalize_date_bound("--to", value, true)?,
+        None => {
+            let ymd = format!("{year:04}-{month:02}-{day:02}");
+            (ymd.clone(), format!("{ymd}T23:59:59Z"))
+        }
+    };
+    if from_rfc > to_rfc {
+        return Err(format!("--from ({from_label}) is after --to ({to_label})"));
+    }
+
     let ServerResponse::AccountUsage { providers } =
         request(client, ClientMessage::ReadAccountUsage).await?
     else {
@@ -382,10 +421,9 @@ async fn monthly_spend(
         if entry.supported {
             return Err(format!("{provider_id}: no usage data returned"));
         }
-        return Err(format!("{provider_id}: monthly spend is not supported"));
+        return Err(format!("{provider_id}: spend reporting is not supported"));
     };
 
-    let prefix = format!("{month}-");
     let mut total_cents = 0.0_f64;
     let mut non_usd_or_unparsed = false;
     let mut matched_buckets = Vec::new();
@@ -395,11 +433,11 @@ async fn monthly_spend(
         .into_iter()
         .flatten()
     {
-        let matches_month = bucket
+        let in_range = bucket
             .get("starting_at")
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|ts| ts.starts_with(&prefix));
-        if !matches_month {
+            .is_some_and(|ts| ts >= from_rfc.as_str() && ts <= to_rfc.as_str());
+        if !in_range {
             continue;
         }
         matched_buckets.push(bucket.clone());
@@ -433,7 +471,8 @@ async fn monthly_spend(
     if json {
         let payload = serde_json::json!({
             "provider": provider_id,
-            "month": month,
+            "from": from_label,
+            "to": to_label,
             "currency": "USD",
             "totalUsd": (total_usd * 100.0).round() / 100.0,
             "days": days,
@@ -443,7 +482,9 @@ async fn monthly_spend(
         print_json!(&payload);
     } else {
         let day_word = if days == 1 { "day" } else { "days" };
-        println!("{provider_id}  {month}  ${total_usd:.2} USD  ({days} {day_word})");
+        println!(
+            "{provider_id}  {from_label}..{to_label}  ${total_usd:.2} USD  ({days} {day_word})"
+        );
         if non_usd_or_unparsed {
             eprintln!("note: non-USD or unparsed amounts were excluded from the USD total");
         }
@@ -487,12 +528,13 @@ async fn execute(client: &Client, command: Command) -> Result<ExitCode, String> 
                 }
             }
         }
-        Command::MonthlySpend {
+        Command::Spend {
             provider,
-            month,
+            from,
+            to,
             json,
         } => {
-            return monthly_spend(client, &provider, month.as_deref(), json).await;
+            return spend(client, &provider, from.as_deref(), to.as_deref(), json).await;
         }
         Command::Runs { json } => {
             let ServerResponse::Runs { runs } = request(client, ClientMessage::ListRuns).await?
