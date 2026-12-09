@@ -42,6 +42,18 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show monthly API spend (defaults to the current UTC month).
+    MonthlySpend {
+        /// Provider id (defaults to claude-api).
+        #[arg(long, default_value = "claude-api")]
+        provider: String,
+        /// Target month in YYYY-MM format (defaults to current UTC month).
+        #[arg(long)]
+        month: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// List runs known to the daemon.
     Runs {
         #[arg(long)]
@@ -306,6 +318,139 @@ async fn stream_run(
     }
 }
 
+fn current_utc_month() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}")
+}
+
+fn validate_month(month: &str) -> Result<(), String> {
+    let bytes = month.as_bytes();
+    let valid_shape = bytes.len() == 7
+        && bytes[4] == b'-'
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit);
+    let valid_month = month
+        .get(5..7)
+        .and_then(|m| m.parse::<u8>().ok())
+        .is_some_and(|m| (1..=12).contains(&m));
+    if valid_shape && valid_month {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid --month '{month}': expected YYYY-MM (for example 2026-12)"
+        ))
+    }
+}
+
+async fn monthly_spend(
+    client: &Client,
+    provider_id: &str,
+    month_arg: Option<&str>,
+    json: bool,
+) -> Result<ExitCode, String> {
+    let month = match month_arg {
+        Some(value) => {
+            validate_month(value)?;
+            value.to_owned()
+        }
+        None => current_utc_month(),
+    };
+    let ServerResponse::AccountUsage { providers } =
+        request(client, ClientMessage::ReadAccountUsage).await?
+    else {
+        return Err("unexpected response to ReadAccountUsage".into());
+    };
+    let entry = providers
+        .into_iter()
+        .find(|entry| entry.provider == provider_id)
+        .ok_or_else(|| format!("unknown provider '{provider_id}'"))?;
+    if let Some(error) = entry.error {
+        return Err(format!("{provider_id}: {error}"));
+    }
+    let Some(usage) = entry.usage else {
+        if entry.supported {
+            return Err(format!("{provider_id}: no usage data returned"));
+        }
+        return Err(format!("{provider_id}: monthly spend is not supported"));
+    };
+
+    let prefix = format!("{month}-");
+    let mut total_cents = 0.0_f64;
+    let mut non_usd_or_unparsed = false;
+    let mut matched_buckets = Vec::new();
+    for bucket in usage
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let matches_month = bucket
+            .get("starting_at")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|ts| ts.starts_with(&prefix));
+        if !matches_month {
+            continue;
+        }
+        matched_buckets.push(bucket.clone());
+        for result in bucket
+            .get("results")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(amount) = result.get("amount") else {
+                continue;
+            };
+            let parsed = match amount {
+                serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
+                serde_json::Value::Number(number) => number.as_f64(),
+                _ => None,
+            };
+            let currency = result
+                .get("currency")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("USD");
+            match parsed {
+                Some(cents) if currency.eq_ignore_ascii_case("USD") => total_cents += cents,
+                _ => non_usd_or_unparsed = true,
+            }
+        }
+    }
+
+    let total_usd = total_cents / 100.0;
+    let days = matched_buckets.len();
+    if json {
+        let payload = serde_json::json!({
+            "provider": provider_id,
+            "month": month,
+            "currency": "USD",
+            "totalUsd": (total_usd * 100.0).round() / 100.0,
+            "days": days,
+            "nonUsdOrUnparsedAmountsExcluded": non_usd_or_unparsed,
+            "buckets": matched_buckets,
+        });
+        print_json!(&payload);
+    } else {
+        let day_word = if days == 1 { "day" } else { "days" };
+        println!("{provider_id}  {month}  ${total_usd:.2} USD  ({days} {day_word})");
+        if non_usd_or_unparsed {
+            eprintln!("note: non-USD or unparsed amounts were excluded from the USD total");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 async fn execute(client: &Client, command: Command) -> Result<ExitCode, String> {
     match command {
         Command::Providers { json } => {
@@ -341,6 +486,13 @@ async fn execute(client: &Client, command: Command) -> Result<ExitCode, String> 
                     println!("{}: {state}", entry.provider);
                 }
             }
+        }
+        Command::MonthlySpend {
+            provider,
+            month,
+            json,
+        } => {
+            return monthly_spend(client, &provider, month.as_deref(), json).await;
         }
         Command::Runs { json } => {
             let ServerResponse::Runs { runs } = request(client, ClientMessage::ListRuns).await?

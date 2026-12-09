@@ -1133,7 +1133,7 @@ async fn claude_api_account_usage(
     let base = lookup("ANTHROPIC_BASE_URL")
         .unwrap_or(ANTHROPIC_DEFAULT_BASE_URL)
         .trim_end_matches('/');
-    let starting_at = rfc3339_utc(unix_now().saturating_sub(30 * 86_400));
+    let starting_at = rfc3339_utc((unix_now() / 86_400).saturating_sub(30) * 86_400);
     let url = format!(
         "{base}/v1/organizations/cost_report?starting_at={starting_at}&bucket_width=1d&limit=31"
     );
